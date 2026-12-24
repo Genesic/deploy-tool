@@ -2,7 +2,7 @@
 
 A Go package for deploying Go services from your own machine to a server over SSH. It tests and builds one pushed commit, uploads the binaries and config files, restarts the systemd services and checks them. The server needs no git access and no Go toolchain.
 
-A project keeps a small `cmd/deploy` with its settings and its own checks. Messages are in Traditional Chinese.
+A project keeps a small `cmd/deploy` with its settings and its own checks. What can be the same in every project is fixed or has a default. Messages are in Traditional Chinese.
 
 ## Add it to a project
 
@@ -23,27 +23,16 @@ import (
 
 func main() {
 	deploy.Main(deploy.Config{
-		SSH:    "deploy@example.com",
-		Base:   "/srv/app-a",
-		Branch: "main",
-		Doc:    "docs/deploy.md",
-
-		Test:     []string{"go", "test", "./..."},
-		StampVar: "example.com/app-a/pkg/buildinfo.stamp",
-		Marker:   "APP_A_COMMIT:",
-
-		BinDir:   "bin",
+		Name:     "app-a",
+		SSH:      "deploy@example.com",
 		Binaries: []string{"cmd/web", "cmd/worker", "cmd/report"},
 		Services: []deploy.Service{
-			{Bin: "web", Unit: "app-a-web", Port: 8101},
-			{Bin: "worker", Unit: "app-a-worker", Port: 8102, Path: "/health"},
+			{Bin: "web", Port: 8101},
+			{Bin: "worker", Port: 8102},
 		},
 
-		ConfigFiles:  []string{"app.json"},
-		ConfigDirs:   []string{"nginx/", "systemd/"},
-		EnvFiles:     []deploy.EnvFile{{Path: ".env", Keys: []string{"db_dsn", "jwt_secret"}}},
-		InstallUnits: "systemd/install.sh",
-		NginxDir:     "nginx/",
+		ConfigFiles: []string{"app.json"},
+		EnvFiles:    []deploy.EnvFile{{Path: ".env", Keys: []string{"db_dsn", "jwt_secret"}}},
 		Reminders: []deploy.Reminder{
 			{Prefixes: []string{"nginx/"}, Text: "nginx changed: sudo nginx -t && sudo systemctl reload nginx"},
 		},
@@ -64,18 +53,76 @@ func main() {
 }
 ```
 
-The package that `StampVar` names. Every binary must use it, or the build is refused:
+Every binary must use the `buildinfo` package, or the build is refused. It is how a deploy finds the commit of a file or a running process:
 
 ```go
-package buildinfo
+import "github.com/Genesic/deploy-tool/buildinfo"
 
-// Set by cmd/deploy to "APP_A_COMMIT:<commit>". The prefix must not be
-// written anywhere else in the program: it is how a deploy finds the commit
-// of a file or a running process.
-var stamp string
-
-func Version() string { return stamp }
+log.Printf("commit %s", buildinfo.Commit())
 ```
+
+The files a project needs:
+
+```
+cmd/deploy/main.go           the settings above
+cmd/web/main.go              one directory for each of Binaries
+systemd/install.sh           required
+systemd/app-a-web.service    one for each service: <Name>-<Bin>, or its Unit
+nginx/                       or set NoNginx
+docs/deploy.md               your own deploy document
+```
+
+`systemd/install.sh`, the same for every project. It installs every `.service` file beside it:
+
+```sh
+#!/bin/bash
+# Runs as root on every deploy. It must not start or restart a service.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+changed=
+for unit in *.service; do
+  if ! cmp -s "$unit" "/etc/systemd/system/$unit"; then
+    install -m 0644 "$unit" "/etc/systemd/system/$unit"
+    changed=1
+  fi
+done
+if [ -n "$changed" ]; then
+  systemctl daemon-reload
+fi
+```
+
+`systemd/app-a-web.service`:
+
+```ini
+[Unit]
+Description=app-a web
+After=network.target
+
+[Service]
+# The user of SSH, or a deploy cannot see which commit runs.
+User=deploy
+WorkingDirectory=/srv/app-a
+ExecStart=/srv/app-a/bin/web
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The program must answer 200 on `http://127.0.0.1:<Port><Path>`, here `http://127.0.0.1:8101/ping`.
+
+## The same in every project
+
+These cannot be set:
+
+| | |
+|---|---|
+| `bin/` | the binaries on the server |
+| `bin/deployed-files` | the list of what deploys have put there |
+| `systemd/install.sh` | script of the repository that installs the units, see below. A commit without it is not deployed |
+| `DEPLOY_COMMIT:<commit>` | the stamp in every binary, set in this module's `buildinfo` package |
 
 ## Commands
 
@@ -92,17 +139,17 @@ In a Makefile that exports `GOOS` or `GOARCH`, add `unexport GOOS GOARCH`: `go r
 
 1. HEAD must be `origin/<Branch>` and the working tree clean. The commit is exported to a temporary directory; `Test` and the build (linux/amd64, without cgo) run there. The export has no `.git`. If a test fails, the server is not contacted.
 2. It locks `Base` on the server with `flock`, then only reads: the settings are there, every unit is `enabled`, `Check` passes, nobody changed a config file by hand, `nginx -t` passes. If not, it stops and the server is unchanged. One exception: when `nginx -t` fails and this commit changes `NginxDir`, it goes on, since that may be the repair.
-3. It uploads to `<BinDir>/deploy-new`, then replaces the files that differ, each with one rename, and deletes the ones that are gone from the repository.
-4. `nginx -t` again, `InstallUnits`, and a restart of all services.
+3. It uploads to `bin/deploy-new`, then replaces the files that differ, each with one rename, and deletes the ones that are gone from the repository.
+4. `nginx -t` again, `systemd/install.sh`, and a restart of all services.
 5. Every service must answer 200, not restart for 30 seconds, and run this commit.
 
 **When a check after the restart fails**, the new version stays. The command says why, lists the running and the on-disk commit of every service, and exits non-zero. Fix or `git revert`, push, and deploy again. After a lost connection, run it again: it finishes the job, with the same commit or another one.
 
 ## Files on the server
 
-Only these are ever written or deleted: the `Binaries` in `BinDir`, `ConfigFiles`, everything under `ConfigDirs`, and `Retired`. Never these, wherever they are: `.env*` (except `.env.example`), `logs`, and what `Keep` reports. Any other file is left alone, too. The tool's own directories `<BinDir>/deploy-new` and `<BinDir>/migrate-tmp` are emptied on every run: keep nothing there.
+Only these are ever written or deleted: the `Binaries` in `bin/`, `ConfigFiles`, everything under `ConfigDirs`, and `Retired`. Never these, wherever they are: `.env*` (except `.env.example`), `logs`, and what `Keep` reports. Any other file is left alone, too. The tool's own directories `bin/deploy-new` and `bin/migrate-tmp` are emptied on every run: keep nothing there.
 
-`<BinDir>/deployed-files` lists what deploys have put there: one line for each file, the path and the sha256 of its content. Only a deploy writes it.
+`bin/deployed-files` lists what deploys have put there: one line for each file, the path and the sha256 of its content. Only a deploy writes it.
 
 ### Config files changed by hand
 
@@ -112,7 +159,7 @@ A config file on the server is fine when its content is what a deploy put there,
 - **To drop it**, put the old content back, or delete the file on the server.
 - **No sum in the list** (written by an older tool, or a file no deploy has put there): nobody can tell whether it was changed. Compare it with the repository, then do one of the above, or add the sum to its line.
 - **In the way of a file**: move it away.
-- **A symbolic link** in place of any file of the commit or of `deployed-files`, or of a directory above it: put the real file or directory there. This includes `BinDir` and the binaries. `Base` itself, and what is above it, may be a link. A deploy could otherwise change a file that is not its own.
+- **A symbolic link** in place of any file of the commit or of `deployed-files`, or of a directory above it: put the real file or directory there. This includes `bin` and the binaries. `Base` itself, and what is above it, may be a link. A deploy could otherwise change a file that is not its own.
 
 The binaries of the commit are always replaced. Any file in `Retired`, a former binary too, is deleted only when nobody changed it. A lost executable bit is repaired.
 
@@ -120,19 +167,20 @@ The binaries of the commit are always replaced. Any file in `Retired`, a former 
 
 | Field | |
 |---|---|
-| `SSH`, `Base`, `Branch` | where to connect, the absolute path there, the branch to deploy |
-| `Doc` | your own deploy document, named in error messages |
-| `Test` | command and arguments; must pass before anything is built |
-| `StampVar`, `Marker` | the variable that gets the commit, and the text before it |
-| `BinDir`, `Binaries` | directory of the binaries; the main packages. A binary is named after its directory |
-| `Services` | `Bin`, `Unit` (without `.service`), `Port`, `Path` (default `/ping`). Binaries that are not a service are replaced, not restarted |
-| `ConfigFiles`, `ConfigDirs` | what the server reads from the repository. Directories end with `/` |
+| `Name` | the project, like `app-a`. Required, like `SSH`, `Binaries` and `Services` |
+| `SSH` | where to connect |
+| `Base` | the absolute path there; default `/srv/<Name>` |
+| `Branch` | the branch to deploy; default `main` |
+| `Doc` | your own deploy document, named in error messages; default `docs/deploy.md` |
+| `Test` | command and arguments; must pass before anything is built; default `go test ./...` |
+| `Binaries` | the main packages. A binary is named after its directory |
+| `Services` | `Bin`, `Unit` (without `.service`, default `<Name>-<Bin>`), `Port`, `Path` (default `/ping`). Binaries that are not a service are replaced, not restarted |
+| `ConfigFiles`, `ConfigDirs` | what the server reads from the repository. Directories end with `/`; default `nginx/` and `systemd/`. Your own list replaces the default |
 | `Retired` | files deployed once that are in neither of these any more, and former binaries (`bin/old`): lets a deploy delete them |
 | `Keep` | reports files that belong to the server, also when another setting names them |
 | `EnvFiles` | settings that only the server has, and the keys that must have a value |
-| `DeployedList` | default `<BinDir>/deployed-files` |
-| `InstallUnits` | script that installs the units, see below |
-| `NginxDir` | leave empty for a project without nginx |
+| `NginxDir` | the nginx files; default `nginx/`. Must be in `ConfigFiles` or `ConfigDirs` |
+| `NoNginx` | true for a project without nginx |
 | `Reminders` | what to tell the person when certain files change. A deploy never reloads nginx |
 | `Check` | your own check. It must only read: it runs in a dry run, too |
 | `Migration` | `Env`, `Args`, `Files`, `Script`, see below |
@@ -147,17 +195,17 @@ Scripts in `Check` and `Migration` are sent as they are. Other settings are chec
 
 - Linux on amd64 with systemd, `bash`, `flock`, `curl`, GNU coreutils, `grep`, `sed`, `tar`, `find`.
 - SSH with a key that needs no prompt.
-- `sudo` without a password for `nginx -t`, `bash <InstallUnits>` and `systemctl restart`.
+- `sudo` without a password for `nginx -t`, `bash systemd/install.sh` and `systemctl restart`.
 - The user of `SSH` can write to `Base` and run as the user of the services: reading `/proc/<pid>/exe` needs that.
 
-**`InstallUnits`** runs as root on every deploy, after the files are replaced. It copies units to `/etc/systemd/system` and runs `systemctl daemon-reload` if one changed. It must not start or restart a service, and should do nothing when nothing changed.
+**`systemd/install.sh`** runs as root on every deploy, after the files are replaced. It copies units to `/etc/systemd/system` and runs `systemctl daemon-reload` if one changed. It must not start or restart a service, and should do nothing when nothing changed.
 
 **Services** should restart by themselves (`Restart=`) and answer their health path once they are ready.
 
 ## First deploy
 
-1. On the server: create the env files. Install the units and `systemctl enable` each service. The tool never enables or disables a unit, and refuses to deploy while one is not enabled.
-2. Create `<BinDir>/deployed-files`:
+1. On the server: create `Base`, owned by the user of `SSH`, and the env files in it. Copy each unit to `/etc/systemd/system`, then `sudo systemctl daemon-reload` and `sudo systemctl enable app-a-web`: without `--now`, since the binary is not there yet. The tool never enables or disables a unit, and refuses to deploy while one is not enabled.
+2. Create `bin/deployed-files`:
    - Nothing there yet: an empty file.
    - Files from another tool or a checkout: compare the config files with the repository first. When they are as they should be, write one line for each, in `Base`:
 
@@ -173,6 +221,17 @@ Scripts in `Check` and `Migration` are sent as they are. Other settings are chec
 **A new service** needs its unit installed and enabled by a person before the deploy that brings it.
 
 **Going back to a tool that knows a list without sums**: `cut -d' ' -f1 bin/deployed-files >bin/list.tmp && mv bin/list.tmp bin/deployed-files`
+
+## Moving from settings that are gone
+
+`StampVar`, `Marker`, `BinDir`, `DeployedList` and `InstallUnits` no longer exist. For a project that set them:
+
+- Use this module's `buildinfo` package in every binary, `Migration` tools too, and remove your own. Until the next deploy, `status` shows `unknown` for the running version.
+- If the install script was elsewhere, move it to `systemd/install.sh`.
+- If the list was elsewhere, copy it to `bin/deployed-files` on the server before the deploy.
+- If the binaries were elsewhere, put the old paths in `Retired`, and `bin/` in the `ExecStart` of the units. The old files are deleted by the deploy.
+- If you set no `ConfigDirs`, everything under `nginx/` and `systemd/` is deployed now, not only your `ConfigFiles`. To keep the old behavior, set `ConfigDirs: []string{}`.
+- Without nginx, set `NoNginx`: an empty `NginxDir` now means `nginx/`.
 
 ## Work on this package
 

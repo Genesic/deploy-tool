@@ -32,7 +32,7 @@ type digest struct {
 	exec bool
 }
 
-// deployed is the content of Config.DeployedList: every file deploys have put
+// deployed is the content of deployedList: every file deploys have put
 // on the server, with the sha256 of its content. A line is the path and its
 // sums, apart by spaces. While files are being replaced, and after that was
 // interrupted, a path has several sums: any of them may be on the disk. A path
@@ -45,7 +45,7 @@ type deployed map[string][]string
 // swap is one replacement of files: Put come from the upload, Delete go away.
 type swap struct {
 	Put, Delete []string
-	Before      deployed          // DeployedList until now
+	Before      deployed          // deployedList until now
 	After       deployed          // every file of the new commit
 	Live        map[string]digest // what the checks found on the server
 	Blocking    []string          // what they found in the way; all of it is in Delete
@@ -85,11 +85,12 @@ type Remote interface {
 	Migrate(m *Migration, files []File) error
 }
 
-func (c *Config) markerGrep() string { return "grep -aoE '" + c.Marker + "[0-9a-f]{40}'" }
+const markerGrep = "grep -aoE '" + marker + "[0-9a-f]{40}'"
+
+var markerRe = regexp.MustCompile(marker + `([0-9a-f]{40})`)
 
 // commitOf reads a binary or markerGrep output: one marker, none (unknown) or several (error).
-func (c *Config) commitOf(s string) (string, error) {
-	markerRe := regexp.MustCompile(c.Marker + `([0-9a-f]{40})`)
+func commitOf(s string) (string, error) {
 	var shas []string
 	for _, m := range markerRe.FindAllStringSubmatch(s, -1) {
 		if !slices.Contains(shas, m[1]) {
@@ -117,9 +118,11 @@ type host struct {
 // command prepares a script that reads stdin; nil is empty.
 type command func(script string, stdin io.Reader) *exec.Cmd
 
+// sshCommand shares one connection. Its socket must be where no other user can
+// put one first, and the name short: macOS limits the path to 104 bytes.
 func sshCommand(target string) command {
 	return shellCommand("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-		"-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/deploy-tool-%C", "-o", "ControlPersist=60", target)
+		"-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/deploy-%C", "-o", "ControlPersist=60", target)
 }
 
 // shellCommand runs scripts with argv, which takes one as its last argument.
@@ -157,7 +160,7 @@ func (e stepError) Error() string { return fmt.Sprintf("%s: exit %d", e.step, e.
 
 // change refuses to run without the lock: its connection may have ended while
 // others still work, and then someone else can hold it. It also refuses when
-// BinDir is a link: the directories it empties there would be someone else's.
+// binDir is a link: the directories it empties there would be someone else's.
 func (h host) change(step, script string, stdin io.Reader) error {
 	if h.dryRun {
 		_, _ = fmt.Fprintf(h.out, "[dry-run] %s\n", step)
@@ -167,7 +170,7 @@ func (h host) change(step, script string, stdin io.Reader) error {
 		return errLockLost
 	}
 	held := fmt.Sprintf("kill -0 %d 2>/dev/null || { echo '%v'; exit %d; }\n", h.holder, errLockLost, lockLostExit)
-	linked := fmt.Sprintf("links=$(%s)\ntest -z \"$links\" || { echo '是連結：' $links; exit %d; }\n", linksScript([]string{h.cfg.BinDir}), changedExit)
+	linked := fmt.Sprintf("links=$(%s)\ntest -z \"$links\" || { echo '是連結：' $links; exit %d; }\n", linksScript([]string{binDir}), changedExit)
 	cmd := h.command("set -eu; umask 022; "+h.cd()+"\n"+held+linked+script, stdin)
 	cmd.Stdout, cmd.Stderr = h.out, h.out
 	if err := cmd.Run(); err != nil {
@@ -210,24 +213,24 @@ func parseProcs(out string) ([]proc, error) {
 }
 
 func (h host) Exe(pid int) (string, string, error) {
-	out, err := h.Read("read /proc/<pid>/exe", fmt.Sprintf("readlink /proc/%d/exe && { %s /proc/%d/exe | sort -u; true; }", pid, h.cfg.markerGrep(), pid))
+	out, err := h.Read("read /proc/<pid>/exe", fmt.Sprintf("readlink /proc/%d/exe && { %s /proc/%d/exe | sort -u; true; }", pid, markerGrep, pid))
 	if err != nil {
 		return "", "", err
 	}
 	path, rest, _ := strings.Cut(out, "\n")
-	commit, err := h.cfg.commitOf(rest)
+	commit, err := commitOf(rest)
 	return strings.TrimSuffix(path, " (deleted)"), commit, err
 }
 
 func (h host) Commits(paths []string) (map[string]string, error) {
-	out, err := h.Read("read commits", fmt.Sprintf(`for p in %s; do test -f "$p" && echo "$p" $(%s "$p" | sort -u); done; true`, strings.Join(paths, " "), h.cfg.markerGrep()))
+	out, err := h.Read("read commits", fmt.Sprintf(`for p in %s; do test -f "$p" && echo "$p" $(%s "$p" | sort -u); done; true`, strings.Join(paths, " "), markerGrep))
 	if err != nil {
 		return nil, err
 	}
 	m := map[string]string{}
 	for line := range strings.Lines(out) {
 		p, markers, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if m[p], err = h.cfg.commitOf(markers); err != nil {
+		if m[p], err = commitOf(markers); err != nil {
 			return nil, fmt.Errorf("%s: %v", p, err)
 		}
 	}
@@ -270,8 +273,7 @@ func lines(out string) iter.Seq[string] {
 var sumRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func (h host) Deployed() (deployed, error) {
-	list := h.cfg.DeployedList
-	out, err := h.Read("read "+list, "cat "+list)
+	out, err := h.Read("read "+deployedList, "cat "+deployedList)
 	if err != nil {
 		return nil, err
 	}
@@ -279,11 +281,11 @@ func (h host) Deployed() (deployed, error) {
 	for line := range lines(out) {
 		p, rest, _ := strings.Cut(line, " ")
 		if !h.cfg.managed(p) {
-			return nil, fmt.Errorf("%s 裡有不能管理的路徑 %q（以前部署過、現在不要的檔，要列在 Retired）", list, p)
+			return nil, fmt.Errorf("%s 裡有不能管理的路徑 %q（以前部署過、現在不要的檔，要列在 Retired）", deployedList, p)
 		}
 		sums := strings.Fields(rest)
 		if slices.ContainsFunc(sums, func(s string) bool { return !sumRe.MatchString(s) }) {
-			return nil, fmt.Errorf("%s 裡 %s 的雜湊格式不對", list, p)
+			return nil, fmt.Errorf("%s 裡 %s 的雜湊格式不對", deployedList, p)
 		}
 		m.add(deployed{p: sums})
 	}
@@ -410,7 +412,6 @@ func (h *host) Lock() (func(), error) {
 
 // Upload puts files in the stage directory. Nothing in use changes.
 func (h host) Upload(files []File) error {
-	stageDir := h.cfg.stageDir()
 	return h.send(fmt.Sprintf("上傳 %d 個檔到 %s", len(files), stageDir), stageDir, files, "", "")
 }
 
@@ -457,7 +458,6 @@ func (h host) Swap(s swap) error {
 			return fmt.Errorf("refusing remote path %q", p)
 		}
 	}
-	stageDir, deployedList := h.cfg.stageDir(), h.cfg.DeployedList
 	var b strings.Builder
 
 	// Uploading takes a while: look again that nobody edited a config file. This
@@ -523,16 +523,15 @@ func (h host) Swap(s swap) error {
 // whether it worked or not. Only a killed shell can leave it behind; the next
 // run clears it.
 func (h host) Migrate(m *Migration, files []File) error {
-	dir := h.cfg.migrateDir()
-	return h.send("套用 migrations（在暫存目錄 "+dir+"，結束就刪）", dir, files,
-		fmt.Sprintf("trap 'rm -rf %s' EXIT; trap 'exit 1' HUP INT TERM", dir),
-		"dir="+dir+"\n(\n"+m.Script+"\n)") // in a subshell: a cd in Script must not mislead the trap
+	return h.send("套用 migrations（在暫存目錄 "+migrateDir+"，結束就刪）", migrateDir, files,
+		fmt.Sprintf("trap 'rm -rf %s' EXIT; trap 'exit 1' HUP INT TERM", migrateDir),
+		"dir="+migrateDir+"\n(\n"+m.Script+"\n)") // in a subshell: a cd in Script must not mislead the trap
 }
 
-// Restart installs the units of this commit (InstallUnits starts nothing), then
+// Restart installs the units of this commit (installUnits starts nothing), then
 // restarts the services. Whether they start at boot is a person's decision.
 func (h host) Restart() error {
 	units := h.cfg.units()
 	return h.change("裝 systemd unit，重啟 "+strings.Join(units, "、"),
-		fmt.Sprintf("sudo -n bash %s\nsudo -n systemctl restart %s", h.cfg.InstallUnits, strings.Join(units, " ")), nil)
+		fmt.Sprintf("sudo -n bash %s\nsudo -n systemctl restart %s", installUnits, strings.Join(units, " ")), nil)
 }

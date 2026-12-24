@@ -39,16 +39,24 @@ func newFlow(t *testing.T, s shape) *flow {
 	dir := t.TempDir()
 	f := &flow{cfg: s.cfg, repo: filepath.Join(dir, "repo"), dir: dir}
 	f.cfg.Base = filepath.Join(dir, "server", "app")
-	f.cfg.Test = []string{"go", "test", "./..."}
+	f.cfg.Test = nil
+	cfg, err := f.cfg.complete()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cfg = *cfg
+	tool, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	git1(t, dir, "init", "-q", "--bare", "origin.git")
 	git1(t, dir, "init", "-q", "-b", f.cfg.Branch, "repo")
 	git1(t, f.repo, "remote", "add", "origin", filepath.Join(dir, "origin.git"))
-	put(t, f.repo, "go.mod", "module example.com/app\n\ngo 1.24\n", 0o644)
-	put(t, f.repo, "buildinfo/buildinfo.go", "package buildinfo\n\nvar stamp string\n\nfunc Version() string { return stamp }\n", 0o644)
-	put(t, f.repo, "buildinfo/buildinfo_test.go", "package buildinfo\n\nimport \"testing\"\n\nfunc Test(t *testing.T) {}\n", 0o644)
+	put(t, f.repo, "go.mod", "module example.com/app\n\ngo 1.24.2\n\nrequire github.com/Genesic/deploy-tool v0.0.0\n\nreplace github.com/Genesic/deploy-tool => "+strconv.Quote(tool)+"\n", 0o644)
+	put(t, f.repo, "app/app_test.go", "package app\n\nimport \"testing\"\n\nfunc Test(t *testing.T) {}\n", 0o644)
 	for _, d := range append([]string{"cmd/db-migrate"}, f.cfg.Binaries...) {
-		put(t, f.repo, d+"/main.go", "package main\n\nimport \"example.com/app/buildinfo\"\n\nfunc main() { println(buildinfo.Version()) }\n", 0o644)
+		put(t, f.repo, d+"/main.go", "package main\n\nimport \"github.com/Genesic/deploy-tool/buildinfo\"\n\nfunc main() { println(buildinfo.Commit()) }\n", 0o644)
 	}
 	for p, data := range s.configB {
 		mode := os.FileMode(0o644)
@@ -64,14 +72,14 @@ func newFlow(t *testing.T, s shape) *flow {
 	for p, data := range s.own {
 		put(t, f.cfg.Base, p, data, 0o600)
 	}
-	put(t, f.cfg.Base, f.cfg.BinDir+"/deployed-files", "", 0o644)
+	put(t, f.cfg.Base, deployedList, "", 0o644)
 
 	// pid 100+i runs what the last restart found: a copy in dir/running.
 	var show, exes string
 	for i, svc := range f.cfg.Services {
 		pid := strconv.Itoa(100 + i)
 		show += "echo MainPID=" + pid + "; echo NRestarts=0; echo Id=" + svc.Unit + ".service; echo LoadState=loaded; echo SubState=running; echo UnitFileState=$(cat " + dir + "/state/" + svc.Unit + "); echo\n"
-		exes += pid + ") p=" + f.cfg.BinDir + "/" + svc.Bin + ";;\n"
+		exes += pid + ") p=" + bin(svc.Bin) + ";;\n"
 		put(t, dir, "state/"+svc.Unit, "enabled", 0o644)
 	}
 	stub := func(name, script string) { put(t, dir, "stubs/"+name, "#!/bin/bash\n"+script, 0o755) }
@@ -79,7 +87,7 @@ func newFlow(t *testing.T, s shape) *flow {
 	stub("sudo", "shift\nexec \"$@\"\n")
 	stub("nginx", "exit 0\n")
 	stub("curl", "printf 200\n")
-	stub("systemctl", "case $1 in\nshow) "+show+";;\nrestart) mkdir -p "+dir+"/running; cp "+f.cfg.BinDir+"/* "+dir+"/running/ 2>/dev/null; true;;\n*) echo \"unexpected systemctl $*\"; exit 1;;\nesac\n")
+	stub("systemctl", "case $1 in\nshow) "+show+";;\nrestart) mkdir -p "+dir+"/running; cp "+binDir+"/* "+dir+"/running/ 2>/dev/null; true;;\n*) echo \"unexpected systemctl $*\"; exit 1;;\nesac\n")
 	stub("readlink", "pid=${1#/proc/}; case ${pid%/exe} in\n"+exes+"esac\ncd -P "+f.cfg.Base+"/${p%/*} && echo \"$(pwd -P)/${p##*/}\"\n") // the real path, as Linux gives it
 	real, err := exec.LookPath("grep")
 	if err != nil {
@@ -132,11 +140,11 @@ func TestFlow(t *testing.T) {
 			}
 			got := tree(t, f.cfg.Base)
 			for _, dir := range f.cfg.Binaries {
-				p := f.cfg.BinDir + "/" + path.Base(dir)
-				if !strings.Contains(got[p], f.cfg.Marker+sha) {
+				p := bin(path.Base(dir))
+				if !strings.Contains(got[p], marker+sha) {
 					t.Errorf("%s does not carry the commit", p)
 				}
-				if !strings.Contains(got[f.cfg.BinDir+"/deployed-files"], p+" "+sum(got[p])+"\n") {
+				if !strings.Contains(got[deployedList], p+" "+sum(got[p])+"\n") {
 					t.Errorf("%s is not in the list", p)
 				}
 			}
@@ -175,7 +183,7 @@ func TestFlow(t *testing.T) {
 			if err := os.Remove(filepath.Join(f.dir, "contacts")); err != nil {
 				t.Fatal(err)
 			}
-			put(t, f.repo, "buildinfo/buildinfo_test.go", "package buildinfo\n\nimport \"testing\"\n\nfunc Test(t *testing.T) { t.Fatal() }\n", 0o644)
+			put(t, f.repo, "app/app_test.go", "package app\n\nimport \"testing\"\n\nfunc Test(t *testing.T) { t.Fatal() }\n", 0o644)
 			wantErr(t, d.Deploy(), "工作樹不乾淨")
 			f.push(t)
 			wantErr(t, d.Deploy(), "測試沒過")
@@ -211,7 +219,7 @@ func TestFlowWithLinkedBase(t *testing.T) {
 	}
 }
 
-// A binary that does not use StampVar cannot be told apart later: refuse it.
+// A binary that does not use buildinfo cannot be told apart later: refuse it.
 func TestFlowWithoutStamp(t *testing.T) {
 	f := newFlow(t, sharedEnv())
 	put(t, f.repo, "cmd/web-server/main.go", "package main\n\nfunc main() {}\n", 0o644)
@@ -222,18 +230,31 @@ func TestFlowWithoutStamp(t *testing.T) {
 	}
 }
 
+// The install script runs after the swap: a commit without it is refused long before.
+func TestFlowWithoutInstallScript(t *testing.T) {
+	f := newFlow(t, sharedEnv())
+	if err := os.Remove(filepath.Join(f.repo, installUnits)); err != nil {
+		t.Fatal(err)
+	}
+	f.push(t)
+	wantErr(t, f.deployer(t).Deploy(), "沒有 "+installUnits)
+	if f.contacted() {
+		t.Error("contacted the server")
+	}
+}
+
 // The migration is built from the commit; its marker proves it.
 func TestFlowMigrate(t *testing.T) {
 	f := newFlow(t, sharedEnv())
 	m := *f.cfg.Migration
-	m.Script = `grep -aoE 'APP_B_COMMIT:[0-9a-f]+' $dir/db-migrate`
+	m.Script = "grep -aoE '" + marker + "[0-9a-f]+' $dir/db-migrate"
 	f.cfg.Migration = &m
 	before := tree(t, f.cfg.Base)
 	d := f.deployer(t)
 	if err := d.Migrate(nil); err != nil {
 		t.Fatalf("%v\n%s", err, &f.out)
 	}
-	if want := "APP_B_COMMIT:" + git1(t, f.repo, "rev-parse", "HEAD"); !strings.Contains(f.out.String(), want) {
+	if want := marker + git1(t, f.repo, "rev-parse", "HEAD"); !strings.Contains(f.out.String(), want) {
 		t.Errorf("output misses %q:\n%s", want, &f.out)
 	}
 	if !maps.Equal(before, tree(t, f.cfg.Base)) {

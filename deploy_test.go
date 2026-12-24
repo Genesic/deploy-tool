@@ -31,7 +31,7 @@ func (w *world) wantDeployed(t *testing.T) {
 	for _, f := range w.l.files {
 		want[f.Path] = string(f.Data)
 	}
-	want[w.cfg.DeployedList] = listOf(w.l.files)
+	want[deployedList] = listOf(w.l.files)
 	got := w.tree(t)
 	for p, data := range want {
 		if g, ok := got[p]; !ok || g != data {
@@ -79,7 +79,7 @@ func TestDeploy(t *testing.T) {
 			t.Errorf("steps %s, want %s", got, want)
 		}
 		for p, want := range map[string]os.FileMode{"nginx/example.com": 0o644, "nginx/geo/new.conf": 0o644, "nginx/geo": 0o755, w.script: 0o755,
-			w.cfg.bin(w.cfg.Services[0].Bin): 0o755, w.cfg.EnvFiles[0].Path: 0o600} {
+			bin(w.cfg.Services[0].Bin): 0o755, w.cfg.EnvFiles[0].Path: 0o600} {
 			if fi, err := os.Stat(filepath.Join(w.cfg.Base, p)); err != nil || fi.Mode().Perm() != want {
 				t.Errorf("%s: %v %v, want %v", p, fi.Mode(), err, want)
 			}
@@ -137,9 +137,9 @@ func TestServerRefusals(t *testing.T) {
 				w.r.nginx = []error{errors.New("nginx broken")}
 			},
 			s.cfg.EnvFiles[0].Path: func(t *testing.T, w *world) { w.remove(t, w.cfg.EnvFiles[0].Path) },
-			"deployed-files":       func(t *testing.T, w *world) { w.remove(t, w.cfg.DeployedList) },
-			".env_own":             func(t *testing.T, w *world) { w.put(t, w.cfg.DeployedList, "nginx/.env_own\n") },
-			"雜湊格式不對":               func(t *testing.T, w *world) { w.put(t, w.cfg.DeployedList, "nginx/x $(id)\n") },
+			"deployed-files":       func(t *testing.T, w *world) { w.remove(t, deployedList) },
+			".env_own":             func(t *testing.T, w *world) { w.put(t, deployedList, "nginx/.env_own\n") },
+			"雜湊格式不對":               func(t *testing.T, w *world) { w.put(t, deployedList, "nginx/x $(id)\n") },
 			"cut off":              func(_ *testing.T, w *world) { w.r.uploadErr = errors.New("cut off") },
 		} {
 			w := newWorld(t, s)
@@ -321,7 +321,7 @@ func TestRepairNginx(t *testing.T) {
 
 func TestWithoutNginx(t *testing.T) {
 	s := sharedEnv()
-	s.cfg.NginxDir = ""
+	s.cfg.NoNginx = true
 	w := newWorld(t, s)
 	w.mustDeploy(t)
 	if slices.Contains(w.r.steps, "nginx") {
@@ -379,7 +379,7 @@ func TestEditedButUnchangedInCommit(t *testing.T) {
 func TestBinariesAreAlwaysReplaced(t *testing.T) {
 	forShapes(t, func(t *testing.T, s shape) {
 		w := newWorld(t, s)
-		w.put(t, w.cfg.bin(w.cfg.Services[0].Bin), "built by hand")
+		w.put(t, bin(w.cfg.Services[0].Bin), "built by hand")
 		w.mustDeploy(t)
 	})
 }
@@ -389,8 +389,8 @@ func TestBinariesAreAlwaysReplaced(t *testing.T) {
 func TestChangedByHand(t *testing.T) {
 	forShapes(t, func(t *testing.T, s shape) {
 		const missing = "nginx/missing.conf"
-		bin := s.cfg.BinDir + "/" + s.cfg.Services[0].Bin
-		oldScript, oldJob := s.cfg.BinDir+"/old.sh", s.cfg.BinDir+"/jobs/old.sh"
+		bin := bin(s.cfg.Services[0].Bin)
+		oldScript, oldJob := binDir+"/old.sh", binDir+"/jobs/old.sh"
 		s.cfg.Retired = append(s.cfg.Retired, oldScript, oldJob)
 		s.configA = with(s.configA, map[string]string{missing: "missing", oldScript: "old", oldJob: "old"})
 
@@ -471,7 +471,7 @@ func TestChangedByHand(t *testing.T) {
 								t.Errorf("not named: %v\n%s", err, w.out)
 							}
 							after := w.tree(t)
-							if kind == "linked directory" && name == s.cfg.BinDir { // the upload stays: not even that is touched behind a link
+							if kind == "linked directory" && name == binDir { // the upload stays: not even that is touched behind a link
 								maps.DeleteFunc(after, func(p, _ string) bool { return strings.Contains(p, "/deploy-new/") })
 							}
 							if !maps.Equal(before, after) {
@@ -525,42 +525,36 @@ func TestLostLock(t *testing.T) {
 	}
 }
 
-// BinDir, or a directory above it, became a link to a place that has files
-// under the tool's own names: no step may empty them, not even to clean up.
+// binDir became a link to a place that has files under the tool's own names:
+// no step may empty them, not even to clean up.
 func TestLinkedBinDir(t *testing.T) {
-	for _, linked := range []string{"tools", "tools/bin"} {
-		s := sharedEnv()
-		s.cfg.BinDir = "tools/bin"
-		w := newWorld(t, s)
-		plan, err := w.plan(w.l.files)
-		if err != nil {
-			t.Fatal(err)
+	w := newWorld(t, sharedEnv())
+	plan, err := w.plan(w.l.files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, own := range []string{"logs/deploy-new/x", "logs/migrate-tmp/x"} {
+		w.put(t, own, "x")
+	}
+	p := filepath.Join(w.cfg.Base, binDir)
+	if err := errors.Join(os.Rename(p, p+".saved"), os.Symlink(filepath.Join(w.cfg.Base, "logs"), p)); err != nil {
+		t.Fatal(err)
+	}
+	before := w.tree(t)
+	w.r.holder = os.Getpid()
+	for name, change := range map[string]func() error{
+		"upload":  func() error { return w.r.host.Upload(w.l.files) },
+		"swap":    func() error { return w.r.host.Swap(plan) },
+		"restart": w.r.host.Restart,
+		"migrate": func() error { return w.Migrate(nil) },
+	} {
+		w.out.Reset()
+		if err := change(); err == nil || !strings.Contains(w.out.String(), "是連結： "+binDir+"\n") {
+			t.Errorf("%s: %v\n%s", name, err, w.out)
 		}
-		for _, dir := range []string{"logs/", "logs/bin/"} {
-			for _, own := range []string{"deploy-new/x", "migrate-tmp/x"} {
-				w.put(t, dir+own, "x")
-			}
-		}
-		p := filepath.Join(w.cfg.Base, linked)
-		if err := errors.Join(os.Rename(p, p+".saved"), os.Symlink(filepath.Join(w.cfg.Base, "logs"), p)); err != nil {
-			t.Fatal(err)
-		}
-		before := w.tree(t)
-		w.r.holder = os.Getpid()
-		for name, change := range map[string]func() error{
-			"upload":  func() error { return w.r.host.Upload(w.l.files) },
-			"swap":    func() error { return w.r.host.Swap(plan) },
-			"restart": w.r.host.Restart,
-			"migrate": func() error { return w.Migrate(nil) },
-		} {
-			w.out.Reset()
-			if err := change(); err == nil || !strings.Contains(w.out.String(), "是連結： "+linked+"\n") {
-				t.Errorf("%s, %s: %v\n%s", linked, name, err, w.out)
-			}
-			w.r.holder = os.Getpid() // Migrate gave it back
-			if !maps.Equal(before, w.tree(t)) {
-				t.Fatalf("%s, %s: files changed", linked, name)
-			}
+		w.r.holder = os.Getpid() // Migrate gave it back
+		if !maps.Equal(before, w.tree(t)) {
+			t.Fatalf("%s: files changed", name)
 		}
 	}
 }
@@ -613,7 +607,7 @@ func TestCutOffScript(t *testing.T) {
 func TestOldList(t *testing.T) {
 	forShapes(t, func(t *testing.T, s shape) {
 		w := newWorld(t, s)
-		w.put(t, w.cfg.DeployedList, oldList(w.release(shaA, w.configA)))
+		w.put(t, deployedList, oldList(w.release(shaA, w.configA)))
 		var differ []string
 		for p, data := range w.configA {
 			if w.configB[p] != data {
@@ -638,7 +632,7 @@ func TestOldList(t *testing.T) {
 
 		// Or a person looked at the differences and added the sums.
 		w = newWorld(t, s)
-		w.put(t, w.cfg.DeployedList, oldList(w.release(shaA, nil))+listOf(w.release(shaA, w.configA)))
+		w.put(t, deployedList, oldList(w.release(shaA, nil))+listOf(w.release(shaA, w.configA)))
 		w.mustDeploy(t)
 	})
 }
@@ -700,7 +694,7 @@ const lastList = -1 // for cutSwap: everything is moved, only the final list is 
 func (w *world) cutSwap(after int) (complete *bool, restore func()) {
 	real, complete := w.r.command, new(bool)
 	w.r.command = func(script string, stdin io.Reader) *exec.Cmd {
-		if strings.Contains(script, w.cfg.stageDir()+"/.list") {
+		if strings.Contains(script, stageDir+"/.list") {
 			lines := strings.Split(script, "\n")
 			var lists []int
 			for i, line := range lines {
@@ -847,7 +841,7 @@ func TestDryRun(t *testing.T) {
 		if !maps.Equal(before, w.tree(t)) {
 			t.Error("dry run changed files")
 		}
-		for _, want := range []string{"刪除 nginx/gone.conf", "刪除 " + w.retired, "換成新版 nginx/example.com", "換成新版 " + w.cfg.bin(w.cfg.Services[0].Bin)} {
+		for _, want := range []string{"刪除 nginx/gone.conf", "刪除 " + w.retired, "換成新版 nginx/example.com", "換成新版 " + bin(w.cfg.Services[0].Bin)} {
 			if !strings.Contains(w.out.String(), "[dry-run] "+want) {
 				t.Errorf("output misses %q:\n%s", want, w.out)
 			}
@@ -864,7 +858,7 @@ func TestReminders(t *testing.T) {
 		"nginx/example.com": "👉 reload nginx\n",
 		"infra/backup.sh":   "👉 see infra/README.md\n",
 		"nginx/geo/x":       "",
-		"build/api":         "",
+		"bin/api":           "",
 	} {
 		w.out.Reset()
 		w.remind([]string{changed})
@@ -876,9 +870,9 @@ func TestReminders(t *testing.T) {
 
 func TestStatus(t *testing.T) {
 	w := newWorld(t, perService())
-	w.put(t, "build/web", w.cfg.Marker+shaB)
-	w.put(t, "build/report", "no marker")
-	w.remove(t, "build/lists")
+	w.put(t, "bin/web", marker+shaB)
+	w.put(t, "bin/report", "no marker")
+	w.remove(t, "bin/lists")
 	if err := w.Status(); err != nil {
 		t.Fatal(err)
 	}
@@ -900,16 +894,17 @@ func TestManaged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{"build/api", "build/lists", "build/old-job", "infra/.env.example", "infra/db/setup.sh", "nginx/example.com", "public/ads.txt", "scripts/run-lists.sh", "systemd/install.sh", "old_release.json"} {
+	for _, p := range []string{"bin/api", "bin/lists", "bin/old-job", "infra/.env.example", "infra/db/setup.sh", "nginx/example.com", "public/ads.txt", "scripts/run-lists.sh", "systemd/install.sh", "old_release.json"} {
 		if !c.managed(p) {
 			t.Errorf("%s should be managed", p)
 		}
 	}
 	refused := []string{
 		"", ".", "/etc/passwd", "infra/../.env.api", "infra//x", "infra/", "infra/a b", "infra/$(x)", "infra/x\n", "infra/data/x",
-		c.DeployedList, "build/deploy-new/api", "build/api.prev", "migrations/x.sql", "app/web/x.go",
+		deployedList, stageDir, "bin/deploy-new/api", "bin/api.prev", "migrations/x.sql", "app/web/x.go",
 		"tools/lists/main.go", "public/reports", "infra/.env.prod", "nginx/logs/x",
 	}
+	c.Retired = append(c.Retired, deployedList, stageDir, "bin/deploy-new/api", migrateDir+"/x") // not even when a setting names them
 	refused = slices.AppendSeq(refused, maps.Keys(perService().own))
 	for _, p := range refused {
 		if p != "nginx/hand-made.conf" && c.managed(p) { // may be deployed one day; unlisted, so never deleted
@@ -925,7 +920,7 @@ func TestManaged(t *testing.T) {
 // What belongs to the server is never managed, wherever it is and whatever names it.
 func TestProtected(t *testing.T) {
 	forShapes(t, func(t *testing.T, s shape) {
-		for _, dir := range []string{"", "nginx/", s.cfg.BinDir + "/", s.cfg.BinDir + "/jobs/"} {
+		for _, dir := range []string{"", "nginx/", binDir + "/", binDir + "/jobs/"} {
 			for _, name := range []string{".env", ".env.worker", ".env/x", "logs", "logs/x", "a/logs/b", "kept"} {
 				p := dir + name
 				c := s.cfg
@@ -934,9 +929,8 @@ func TestProtected(t *testing.T) {
 					t.Fatal(err)
 				}
 				for field, set := range map[string]func(*Config){
-					"ConfigFiles":  func(c *Config) { c.ConfigFiles = append(slices.Clone(c.ConfigFiles), p) },
-					"DeployedList": func(c *Config) { c.DeployedList = p },
-					"Retired":      func(c *Config) { c.Retired = append(slices.Clone(c.Retired), p) },
+					"ConfigFiles": func(c *Config) { c.ConfigFiles = append(slices.Clone(c.ConfigFiles), p) },
+					"Retired":     func(c *Config) { c.Retired = append(slices.Clone(c.Retired), p) },
 				} {
 					c := c
 					set(&c)
@@ -951,7 +945,7 @@ func TestProtected(t *testing.T) {
 				w := newWorld(t, s)
 				w.cfg.Keep = c.Keep
 				w.cfg.Retired = append(slices.Clone(w.cfg.Retired), p)
-				w.put(t, w.cfg.DeployedList, p+" "+sum("x")+"\n")
+				w.put(t, deployedList, p+" "+sum("x")+"\n")
 				w.wantRefused(t, p)
 			}
 		}
@@ -1057,49 +1051,43 @@ func TestStatusWithFailedQueries(t *testing.T) {
 }
 
 func TestTwoMarkers(t *testing.T) {
-	c := perService().cfg
-	if _, err := c.commitOf(c.Marker + shaA + c.Marker + shaB); err == nil {
+	if _, err := commitOf(marker + shaA + marker + shaB); err == nil {
 		t.Error("two markers accepted")
 	}
 }
 
 func TestConfigChecks(t *testing.T) {
-	forShapes(t, func(t *testing.T, s shape) {
-		if _, err := s.cfg.complete(); err != nil {
-			t.Error(err)
-		}
-	})
 	for part, set := range map[string]func(*Config){
-		"SSH":                  func(c *Config) { c.SSH = "-oProxyCommand=x" },
-		"Base":                 func(c *Config) { c.Base = "srv/app" },
-		"Branch":               func(c *Config) { c.Branch = "" },
-		"Doc":                  func(c *Config) { c.Doc = "" },
-		"Test":                 func(c *Config) { c.Test = nil },
-		"Marker":               func(c *Config) { c.Marker = "a.*'" },
-		"StampVar":             func(c *Config) { c.StampVar = "main.x -extld=y" },
-		"BinDir":               func(c *Config) { c.BinDir = "../bin" },
-		"重疊":                   func(c *Config) { c.ConfigDirs = append(c.ConfigDirs, "bin/") },
-		"NginxDir":             func(c *Config) { c.NginxDir = "nginx" },
-		"ConfigDirs":           func(c *Config) { c.ConfigDirs = append(c.ConfigDirs, "docs") },
-		"不是工具可以管理的路徑":          func(c *Config) { c.ConfigFiles = append(c.ConfigFiles, ".env") },
-		"Binaries 有兩個":         func(c *Config) { c.Binaries = append(c.Binaries, "tools/web-server") },
-		`"bin/logs" 不是工具`:      func(c *Config) { c.Binaries = append(c.Binaries, "cmd/logs") },
-		"工具自己用的名稱":             func(c *Config) { c.Binaries = append(c.Binaries, "cmd/deploy-new") },
-		"不在 Binaries":          func(c *Config) { c.Services = append(c.Services, Service{Bin: "x", Unit: "x", Port: 1}) },
-		"Unit":                 func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a;b", Port: 1}} },
-		"重複":                   func(c *Config) { c.Services = append(c.Services, c.Services[0]) },
-		"Port":                 func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a"}} },
-		"的 Path":               func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a", Port: 1, Path: "/$(x)"}} },
-		"env 檔":                func(c *Config) { c.EnvFiles = []EnvFile{{Path: "../x"}} },
-		"會被部署蓋掉":               func(c *Config) { c.EnvFiles = []EnvFile{{Path: "app.json"}} },
-		"key":                  func(c *Config) { c.EnvFiles = []EnvFile{{Path: ".env", Keys: []string{"a b"}}} },
-		"Migration":            func(c *Config) { c.Migration = &Migration{Env: EnvFile{Path: ".env"}} },
-		"工具要寫 bin/migrate-tmp": func(c *Config) { c.Keep = func(p string) bool { return p == "bin/migrate-tmp" } },
-		"DeployedList":         func(c *Config) { c.DeployedList = "nginx/list" },
-		"InstallUnits":         func(c *Config) { c.InstallUnits = "install.sh" },
-		"沒有 Services":          func(c *Config) { c.Services = nil },
-		"沒有 Binaries":          func(c *Config) { c.Binaries = nil },
-		`"/tmp" 不是工具可以`:        func(c *Config) { c.Retired = []string{"/tmp"} },
+		"SSH":                       func(c *Config) { c.SSH = "-oProxyCommand=x" },
+		"Base":                      func(c *Config) { c.Base = "srv/app" },
+		"Branch":                    func(c *Config) { c.Branch = "a b" },
+		"Name \"\"":                 func(c *Config) { c.Name = "" },
+		"Name \"a/b\"":              func(c *Config) { c.Name = "a/b" },
+		"重疊":                        func(c *Config) { c.ConfigDirs = append(c.ConfigDirs, "bin/") },
+		"NginxDir":                  func(c *Config) { c.NginxDir = "nginx" },
+		`NginxDir "ngnix/" 不在`:      func(c *Config) { c.NginxDir = "ngnix/" },
+		"沒有用 nginx 就設 NoNginx":      func(c *Config) { c.ConfigDirs = []string{"systemd/"} },
+		"只能設一個":                     func(c *Config) { c.NoNginx, c.NginxDir = true, "nginx/" },
+		"ConfigDirs":                func(c *Config) { c.ConfigDirs = append(c.ConfigDirs, "docs") },
+		"不是工具可以管理的路徑":               func(c *Config) { c.ConfigFiles = append(c.ConfigFiles, ".env") },
+		"Binaries 有兩個":              func(c *Config) { c.Binaries = append(c.Binaries, "tools/web-server") },
+		`"bin/logs" 不是工具`:           func(c *Config) { c.Binaries = append(c.Binaries, "cmd/logs") },
+		`"bin/deploy-new" 不是工具`:     func(c *Config) { c.Binaries = append(c.Binaries, "cmd/deploy-new") },
+		"不在 Binaries":               func(c *Config) { c.Services = append(c.Services, Service{Bin: "x", Unit: "x", Port: 1}) },
+		"Unit":                      func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a;b", Port: 1}} },
+		"重複":                        func(c *Config) { c.Services = append(c.Services, c.Services[0]) },
+		"Port":                      func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a"}} },
+		"的 Path":                    func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a", Port: 1, Path: "/$(x)"}} },
+		"env 檔":                     func(c *Config) { c.EnvFiles = []EnvFile{{Path: "../x"}} },
+		"會被部署蓋掉":                    func(c *Config) { c.EnvFiles = []EnvFile{{Path: "app.json"}} },
+		"key":                       func(c *Config) { c.EnvFiles = []EnvFile{{Path: ".env", Keys: []string{"a b"}}} },
+		"Migration":                 func(c *Config) { c.Migration = &Migration{Env: EnvFile{Path: ".env"}} },
+		"工具要寫 bin/migrate-tmp":      func(c *Config) { c.Keep = func(p string) bool { return p == "bin/migrate-tmp" } },
+		`"bin/deployed-files" 不是工具`: func(c *Config) { c.Retired = []string{"bin/deployed-files"} },
+		"systemd/install.sh 要在":     func(c *Config) { c.ConfigDirs = []string{"nginx/"} },
+		"沒有 Services":               func(c *Config) { c.Services = nil },
+		"沒有 Binaries":               func(c *Config) { c.Binaries = nil },
+		`"/tmp" 不是工具可以`:             func(c *Config) { c.Retired = []string{"/tmp"} },
 	} {
 		c := sharedEnv().cfg
 		set(&c)
@@ -1108,9 +1096,36 @@ func TestConfigChecks(t *testing.T) {
 	}
 }
 
+func TestDefaults(t *testing.T) {
+	c, err := Config{Name: "app-a", SSH: "app-a", Binaries: []string{"cmd/web"}, Services: []Service{{Bin: "web", Port: 1}}}.complete()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fmt.Sprint(c.Base, c.Branch, c.Doc, c.Test, c.ConfigDirs, c.NginxDir, c.Services)
+	want := fmt.Sprint("/srv/app-a", "main", "docs/deploy.md", []string{"go", "test", "./..."}, []string{"nginx/", "systemd/"}, "nginx/", []Service{{"web", "app-a-web", 1, "/ping"}})
+	if got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// nginx files may be anywhere a deploy writes: a directory, a part of one, or single files.
+func TestNginxDirIsDeployed(t *testing.T) {
+	for _, set := range []func(*Config){
+		func(c *Config) { c.ConfigDirs, c.NginxDir = []string{"infra/", "systemd/"}, "infra/nginx/" },
+		func(c *Config) { c.ConfigDirs, c.NginxDir = []string{"infra/nginx/", "systemd/"}, "infra/" },
+		func(c *Config) { c.ConfigDirs, c.ConfigFiles = []string{"systemd/"}, []string{"nginx/site.conf"} },
+	} {
+		c := sharedEnv().cfg
+		set(&c)
+		if _, err := c.complete(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestRetiredBinary(t *testing.T) {
 	w := newWorld(t, perService())
-	w.put(t, "build/old-job", "old")
-	w.put(t, w.cfg.DeployedList, listOf(append(w.release(shaA, w.configA), File{Path: "build/old-job", Data: []byte("old")})))
+	w.put(t, "bin/old-job", "old")
+	w.put(t, deployedList, listOf(append(w.release(shaA, w.configA), File{Path: "bin/old-job", Data: []byte("old")})))
 	w.mustDeploy(t)
 }

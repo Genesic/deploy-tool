@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -219,6 +220,10 @@ func (g git) Build(sha string) ([]File, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Without it, a deploy would only fail after the files were replaced.
+	if !slices.ContainsFunc(config, func(f File) bool { return f.Path == installUnits }) {
+		return nil, fmt.Errorf("這個 commit 沒有 %s，不部署", installUnits)
+	}
 	src, err := exportTemp(files)
 	if err != nil {
 		return nil, err
@@ -229,7 +234,7 @@ func (g git) Build(sha string) ([]File, error) {
 	}
 	built, err := g.compile(src, sha, g.cfg.Binaries)
 	for i := range built {
-		built[i].Path = g.cfg.bin(built[i].Path)
+		built[i].Path = bin(built[i].Path)
 	}
 	return append(config, built...), err
 }
@@ -242,7 +247,7 @@ func (g git) compile(src, sha string, dirs []string) ([]File, error) {
 		return nil, err
 	}
 	defer func() { _ = os.RemoveAll(out) }()
-	args := []string{"build", "-trimpath", "-ldflags", "-s -w -X " + g.cfg.StampVar + "=" + g.cfg.Marker + sha, "-o", out + "/"}
+	args := []string{"build", "-trimpath", "-ldflags", "-s -w -X " + stampVar + "=" + marker + sha, "-o", out + "/"}
 	for _, dir := range dirs {
 		args = append(args, "./"+dir)
 	}
@@ -256,8 +261,8 @@ func (g git) compile(src, sha string, dirs []string) ([]File, error) {
 		if err != nil {
 			return nil, err
 		}
-		if got, err := g.cfg.commitOf(string(b)); err != nil || got != sha {
-			return nil, fmt.Errorf("%s 編出來的 commit 標記是 %q，不是 %s（main 要用到 %s）", name, got, short(sha), g.cfg.StampVar)
+		if got, err := commitOf(string(b)); err != nil || got != sha {
+			return nil, fmt.Errorf("%s 編出來的 commit 標記是 %q，不是 %s（main 要用到 %s 的 Commit）", name, got, short(sha), buildinfoPkg)
 		}
 		files = append(files, File{Path: name, Exec: true, Data: b})
 	}

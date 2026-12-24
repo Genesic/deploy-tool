@@ -261,7 +261,7 @@ func (d *deployer) checkEnabled() error {
 // plan compares the commit with the server and makes sure it can be deployed.
 // It only reads.
 func (d *deployer) plan(files []File) (swap, error) {
-	if err := d.checkExist([]string{d.cfg.DeployedList}); err != nil {
+	if err := d.checkExist([]string{deployedList}); err != nil {
 		return swap{}, err
 	}
 	if err := d.checkEnv(d.cfg.EnvFiles); err != nil {
@@ -325,7 +325,7 @@ func (d *deployer) checkUntouched(s swap) error {
 
 	// Behind a link is another file: one that a deploy must not touch, or one it
 	// has under another name. So there are none, for any path and any reason.
-	links, err := d.remote.Links(append(s.listed(), d.cfg.DeployedList))
+	links, err := d.remote.Links(append(s.listed(), deployedList))
 	if err != nil {
 		return err
 	}
@@ -337,7 +337,7 @@ func (d *deployer) checkUntouched(s swap) error {
 		}
 	}
 	list("在伺服器上被改過", changed)
-	list("跟新版不同，而 "+d.cfg.DeployedList+" 沒有它的雜湊，不知道有沒有被改過", unknown)
+	list("跟新版不同，而 "+deployedList+" 沒有它的雜湊，不知道有沒有被改過", unknown)
 	list("擋住檔案的位置，不是部署放的", blocking)
 	list("是連結，部署只處理一般的檔案和目錄", links)
 	if msg.Len() == 0 {
@@ -414,7 +414,7 @@ func (d *deployer) stable(svc Service, before, after proc, want string) error {
 	if err != nil {
 		return fmt.Errorf("%s：%v", svc.Unit, err)
 	}
-	if !strings.HasSuffix(exe, "/"+d.cfg.bin(svc.Bin)) || commit != want {
+	if !strings.HasSuffix(exe, "/"+bin(svc.Bin)) || commit != want {
 		return fmt.Errorf("%s：正在跑 %s（%s），不是 %s", svc.Unit, short(commit), exe, short(want))
 	}
 	return nil
@@ -448,14 +448,14 @@ func (d *deployer) table() error {
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		paths = append(paths, d.cfg.bin(name))
+		paths = append(paths, bin(name))
 		width = max(width, len(name))
 	}
 	commits, commitsErr := d.remote.Commits(paths)
 	errs := []error{procsErr, commitsErr}
 	for _, name := range names {
 		disk := "missing"
-		if c, ok := commits[d.cfg.bin(name)]; ok {
+		if c, ok := commits[bin(name)]; ok {
 			disk = short(c)
 		} else if commitsErr != nil {
 			disk = "?"

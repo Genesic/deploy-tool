@@ -5,6 +5,7 @@
 package deploy
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
@@ -13,36 +14,47 @@ import (
 	"strings"
 )
 
+// These are the same for every project.
+const (
+	binDir       = "bin"                      // where the binaries go
+	deployedList = binDir + "/deployed-files" // see type deployed
+	stageDir     = binDir + "/deploy-new"     // holds a full upload, before any file is replaced
+	migrateDir   = binDir + "/migrate-tmp"
+	installUnits = "systemd/install.sh" // installs the systemd units; run as root, must not start a service
+
+	// marker and the commit are the value of stampVar in every binary.
+	marker   = "DEPLOY_COMMIT:"
+	stampVar = buildinfoPkg + ".stamp"
+
+	buildinfoPkg = "github.com/Genesic/deploy-tool/buildinfo"
+)
+
 // Config describes one project and its server. Paths are relative to the
 // repository, and to Base on the server, unless said otherwise.
 type Config struct {
+	Name   string // the project, like "app-a"; the defaults of Base and Service.Unit use it
 	SSH    string // where ssh connects to: user@host or a Host of ~/.ssh/config
-	Base   string // absolute path on the server that holds the files
-	Branch string // the branch to deploy; HEAD must be origin/<Branch>
-	Doc    string // the project's own deploy document, named in error messages
+	Base   string // absolute path on the server that holds the files; default /srv/<Name>
+	Branch string // the branch to deploy; HEAD must be origin/<Branch>; default main
+	Doc    string // the project's own deploy document, named in error messages; default docs/deploy.md
 
-	Test     []string // the command that must pass first; runs in an export of the commit
-	StampVar string   // package path and name of the string variable that gets Marker + commit
-	Marker   string   // like "APP_COMMIT:"; must appear in a binary only as part of StampVar
-
-	BinDir   string   // where the binaries go, like "bin"
+	Test     []string // the command that must pass first; runs in an export of the commit; default go test ./...
 	Binaries []string // main packages, like "cmd/web"; go build names each after its directory
 	Services []Service
 
 	ConfigFiles []string // files of the repository the server reads
-	ConfigDirs  []string // directories of such files, each with a final slash
-	// Retired were deployed once and may still be in the server's DeployedList:
+	ConfigDirs  []string // directories of such files, each with a final slash; default nginx/ and systemd/
+	// Retired were deployed once and may still be in the server's deployedList:
 	// a deploy must be allowed to delete them. Files under ConfigDirs need no entry.
 	Retired []string
 	// Keep reports files that belong to the server, whatever else names them: never
 	// written or deleted. .env* (except .env.example) and logs always are.
 	Keep func(path string) bool
 
-	EnvFiles     []EnvFile // must exist on the server; never uploaded
-	DeployedList string    // default BinDir + "/deployed-files"
-	InstallUnits string    // script that installs the systemd units; run as root, must not start a service
-	NginxDir     string    // like "nginx/": test nginx before and after; empty leaves nginx alone
-	Reminders    []Reminder
+	EnvFiles  []EnvFile // must exist on the server; never uploaded
+	NginxDir  string    // test nginx before and after; default nginx/
+	NoNginx   bool      // leave nginx alone
+	Reminders []Reminder
 
 	// Check is the project's own look at the server before anything changes. It
 	// must only read: it also runs in a dry run.
@@ -54,7 +66,7 @@ type Config struct {
 // Service is a long-running systemd service.
 type Service struct {
 	Bin  string // name of the binary it runs
-	Unit string // without .service
+	Unit string // without .service; default <Name>-<Bin>
 	Port int
 	Path string // answers 200 when healthy; default /ping
 }
@@ -107,14 +119,13 @@ type File struct {
 }
 
 var (
-	plainPath  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
-	envPath    = regexp.MustCompile(`^[A-Za-z0-9.][A-Za-z0-9._/-]*$`)
-	envKey     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	unitName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]*$`)
-	urlPath    = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
-	markerText = regexp.MustCompile(`^[A-Za-z0-9_]+:$`)
-	stampName  = regexp.MustCompile(`^[A-Za-z0-9_.~/-]+\.[A-Za-z0-9_]+$`)
-	sshTarget  = regexp.MustCompile(`^[^-\s]\S*$`)
+	plainPath = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	envPath   = regexp.MustCompile(`^[A-Za-z0-9.][A-Za-z0-9._/-]*$`)
+	envKey    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	unitName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]*$`)
+	urlPath   = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
+	appName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	sshTarget = regexp.MustCompile(`^[^-\s]\S*$`)
 )
 
 func cleanPath(p string) bool { return plainPath.MatchString(p) && path.Clean(p) == p }
@@ -122,14 +133,23 @@ func cleanPath(p string) bool { return plainPath.MatchString(p) && path.Clean(p)
 // complete fills in the defaults and refuses values that would break a shell
 // script or let a deploy touch files that are not its own.
 func (c Config) complete() (*Config, error) {
+	c.Base = cmp.Or(c.Base, "/srv/"+c.Name)
+	c.Branch = cmp.Or(c.Branch, "main")
+	c.Doc = cmp.Or(c.Doc, "docs/deploy.md")
+	if len(c.Test) == 0 {
+		c.Test = []string{"go", "test", "./..."}
+	}
+	if c.ConfigDirs == nil {
+		c.ConfigDirs = []string{"nginx/", "systemd/"}
+	}
+	if !c.NoNginx {
+		c.NginxDir = cmp.Or(c.NginxDir, "nginx/")
+	}
 	c.Services = slices.Clone(c.Services)
 	for i := range c.Services {
-		if c.Services[i].Path == "" {
-			c.Services[i].Path = "/ping"
-		}
-	}
-	if c.DeployedList == "" {
-		c.DeployedList = c.BinDir + "/deployed-files"
+		s := &c.Services[i]
+		s.Unit = cmp.Or(s.Unit, c.Name+"-"+s.Bin)
+		s.Path = cmp.Or(s.Path, "/ping")
 	}
 
 	var errs []error
@@ -138,19 +158,20 @@ func (c Config) complete() (*Config, error) {
 			errs = append(errs, fmt.Errorf("設定："+format, a...))
 		}
 	}
+	check(appName.MatchString(c.Name), "Name %q 要像 app-a", c.Name)
 	check(sshTarget.MatchString(c.SSH), "SSH %q", c.SSH)
 	check(path.IsAbs(c.Base) && !strings.ContainsAny(c.Base, "\n\x00"), "Base %q 要是絕對路徑", c.Base)
 	check(plainPath.MatchString(c.Branch), "Branch %q", c.Branch)
-	check(c.Doc != "", "沒有 Doc")
-	check(len(c.Test) > 0, "沒有 Test")
-	check(markerText.MatchString(c.Marker), "Marker %q 要像 APP_COMMIT:", c.Marker)
-	check(stampName.MatchString(c.StampVar), "StampVar %q 要像 example.com/app/buildinfo.stamp", c.StampVar)
-	check(cleanPath(c.BinDir), "BinDir %q", c.BinDir)
-	check(c.NginxDir == "" || strings.HasSuffix(c.NginxDir, "/"), "NginxDir %q 最後要有 /", c.NginxDir)
+	if c.NoNginx {
+		check(c.NginxDir == "", "NoNginx 和 NginxDir %q 只能設一個", c.NginxDir)
+	} else {
+		check(strings.HasSuffix(c.NginxDir, "/"), "NginxDir %q 最後要有 /", c.NginxDir)
+		check(c.deploysUnder(c.NginxDir), "NginxDir %q 不在 ConfigFiles 或 ConfigDirs 裡（沒有用 nginx 就設 NoNginx）", c.NginxDir)
+	}
 	for _, d := range c.ConfigDirs {
 		dir, ok := strings.CutSuffix(d, "/")
 		check(ok && cleanPath(dir), "ConfigDirs %q 要像 nginx/", d)
-		check(!strings.HasPrefix(c.BinDir+"/", d) && !strings.HasPrefix(d, c.BinDir+"/"), "ConfigDirs %q 和 BinDir 重疊", d)
+		check(!strings.HasPrefix(binDir+"/", d) && !strings.HasPrefix(d, binDir+"/"), "ConfigDirs %q 和 %s/ 重疊", d, binDir)
 	}
 	for _, p := range slices.Concat(c.ConfigFiles, c.Retired) {
 		check(c.managed(p), "%q 不是工具可以管理的路徑", p)
@@ -162,8 +183,7 @@ func (c Config) complete() (*Config, error) {
 		name := path.Base(dir)
 		check(cleanPath(dir), "Binaries %q", dir)
 		check(!slices.Contains(names, name), "Binaries 有兩個 %s", name)
-		check(c.managed(c.bin(name)), "執行檔 %q 不是工具可以管理的路徑", c.bin(name))
-		check(!slices.Contains([]string{c.stageDir(), c.migrateDir(), c.DeployedList}, c.bin(name)), "%s 是工具自己用的名稱", c.bin(name))
+		check(c.managed(bin(name)), "執行檔 %q 不是工具可以管理的路徑", bin(name))
 		names = append(names, name)
 	}
 	check(len(c.Services) > 0, "沒有 Services")
@@ -189,25 +209,20 @@ func (c Config) complete() (*Config, error) {
 			check(envKey.MatchString(k), "%s 的 key %q", e.Path, k)
 		}
 	}
-	check(cleanPath(c.DeployedList) && !c.managed(c.DeployedList), "DeployedList %q", c.DeployedList)
-	for _, p := range []string{c.DeployedList, c.stageDir(), c.migrateDir()} {
+	for _, p := range []string{deployedList, stageDir, migrateDir} {
 		check(!c.protected(p), "工具要寫 %s，但它是伺服器自己的檔案", p)
 	}
-	check(c.isConfig(c.InstallUnits) && c.managed(c.InstallUnits), "InstallUnits %q 要在 ConfigFiles 或 ConfigDirs 裡", c.InstallUnits)
+	check(c.isConfig(installUnits) && c.managed(installUnits), "%s 要在 ConfigFiles 或 ConfigDirs 裡", installUnits)
 	return &c, errors.Join(errs...)
 }
 
-func (c *Config) bin(name string) string { return c.BinDir + "/" + name }
+func bin(name string) string { return binDir + "/" + name }
 
 // isBin: p is a binary of this version. One in Retired is not: it may as well
 // be a config file of an older layout.
 func (c *Config) isBin(p string) bool {
-	return slices.ContainsFunc(c.Binaries, func(dir string) bool { return c.bin(path.Base(dir)) == p })
+	return slices.ContainsFunc(c.Binaries, func(dir string) bool { return bin(path.Base(dir)) == p })
 }
-
-// stageDir holds a full upload, before any file is replaced.
-func (c *Config) stageDir() string   { return c.bin("deploy-new") }
-func (c *Config) migrateDir() string { return c.bin("migrate-tmp") }
 
 func (c *Config) originRef() string {
 	return "refs/remotes/origin/" + c.Branch // a local branch or tag named origin/<Branch> must not win
@@ -226,6 +241,12 @@ func (c *Config) isConfig(p string) bool {
 	return slices.Contains(c.ConfigFiles, p) || hasPrefix(p, c.ConfigDirs)
 }
 
+// deploysUnder: some file in dir, which ends with a slash, can be deployed.
+func (c *Config) deploysUnder(dir string) bool {
+	return hasPrefix(dir, c.ConfigDirs) ||
+		slices.ContainsFunc(slices.Concat(c.ConfigFiles, c.ConfigDirs), func(p string) bool { return strings.HasPrefix(p, dir) })
+}
+
 func hasPrefix(p string, prefixes []string) bool {
 	return slices.ContainsFunc(prefixes, func(pre string) bool { return strings.HasPrefix(p, pre) })
 }
@@ -234,10 +255,15 @@ func hasPrefix(p string, prefixes []string) bool {
 // also holds files that are not in git (settings, passwords, logs): those must
 // never pass.
 func (c *Config) managed(p string) bool {
-	if !cleanPath(p) || c.protected(p) {
+	if !cleanPath(p) || c.protected(p) || toolOwned(p) {
 		return false
 	}
-	return c.isBin(p) || slices.Contains(c.Retired, p) || !strings.HasPrefix(p, c.BinDir+"/") && c.isConfig(p)
+	return c.isBin(p) || slices.Contains(c.Retired, p) || !strings.HasPrefix(p, binDir+"/") && c.isConfig(p)
+}
+
+// toolOwned: the tool keeps p for itself, so it is never a file of a deploy.
+func toolOwned(p string) bool {
+	return p == deployedList || hasPrefix(p+"/", []string{stageDir + "/", migrateDir + "/"})
 }
 
 // protected: p belongs to the server, whatever the other settings say.

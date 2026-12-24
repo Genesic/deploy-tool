@@ -22,7 +22,7 @@ func TestMigrate(t *testing.T) {
 	for code, wantOK := range map[string]bool{"0": true, "1": false} {
 		w := newWorld(t, perService())
 		before := w.tree(t)
-		w.put(t, w.cfg.migrateDir()+"/leftover", "from a killed run")
+		w.put(t, migrateDir+"/leftover", "from a killed run")
 		err := w.Migrate(fakeTool(t, code))
 		if (err == nil) != wantOK || !strings.Contains(w.out.String(), "applied") {
 			t.Errorf("exit %s: err %v, output %q", code, err, w.out)

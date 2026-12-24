@@ -34,26 +34,22 @@ type shape struct {
 	retired          string
 }
 
-// perService: binaries in build/, one env file for each service.
+// perService: units named by default, one env file for each service.
 func perService() shape {
 	return shape{
 		cfg: Config{
-			SSH: "deploy@app-a.example.com", Base: "/srv/app-a", Branch: "master", Doc: "docs/deploy.md",
-			Test: []string{"go", "test", "./..."}, StampVar: "example.com/app/buildinfo.stamp", Marker: "APP_A_COMMIT:",
-			BinDir:   "build",
+			Name: "app-a", SSH: "deploy@app-a.example.com", Branch: "master",
 			Binaries: []string{"cmd/api", "cmd/backend", "cmd/web", "cmd/report", "tools/lists"},
 			Services: []Service{
-				{Bin: "api", Unit: "app-a-api", Port: 8101}, {Bin: "backend", Unit: "app-a-backend", Port: 8102}, {Bin: "web", Unit: "app-a-web", Port: 8103},
+				{Bin: "api", Port: 8101}, {Bin: "backend", Port: 8102}, {Bin: "web", Port: 8103},
 			},
 			ConfigFiles: []string{"scripts/run-lists.sh"},
 			ConfigDirs:  []string{"infra/", "nginx/", "public/", "systemd/"},
-			Retired:     []string{"old_release.json", "scripts/run-report.sh", "build/old-job"},
+			Retired:     []string{"old_release.json", "scripts/run-report.sh", "bin/old-job"},
 			Keep: func(p string) bool {
 				return strings.HasPrefix(p, "public/reports") || strings.HasPrefix(p, "infra/data/")
 			},
-			EnvFiles:     []EnvFile{{Path: ".env.api", Keys: []string{"db_dsn"}}, {Path: ".env.backend"}, {Path: ".env.web"}},
-			InstallUnits: "systemd/install.sh",
-			NginxDir:     "nginx/",
+			EnvFiles: []EnvFile{{Path: ".env.api", Keys: []string{"db_dsn"}}, {Path: ".env.backend"}, {Path: ".env.web"}},
 			Reminders: []Reminder{
 				{[]string{"nginx/example.com"}, "reload nginx"},
 				{[]string{"infra/"}, "see infra/README.md"},
@@ -85,41 +81,37 @@ func perService() shape {
 		},
 		own: map[string]string{
 			".env.api": "db_dsn=secret\n", ".env.backend": "secret", ".env.web": "secret",
-			".env.migrate":             "log_level=info\ndb_dsn=postgres://m:p@h/db?a=b\n",
-			"infra/.env":               "secret",
-			"build/tool":               "old tool",
-			"build/web.prev":           "old web",
-			"build/deployed-files.tmp": "saved by hand",
-			"logs/api-out.log":         "log",
-			"public/reports/1.xml":     "report",
-			"public/reports.lock":      "",
-			"nginx/hand-made.conf":     "not in git, not deployed by us",
-			"../shared/geo/list.txt":   "geo",
-			"app/old-source.go":        "left from a git checkout",
+			".env.migrate":           "log_level=info\ndb_dsn=postgres://m:p@h/db?a=b\n",
+			"infra/.env":             "secret",
+			"bin/tool":               "old tool",
+			"bin/web.prev":           "old web",
+			"bin/deployed-files.tmp": "saved by hand",
+			"logs/api-out.log":       "log",
+			"public/reports/1.xml":   "report",
+			"public/reports.lock":    "",
+			"nginx/hand-made.conf":   "not in git, not deployed by us",
+			"../shared/geo/list.txt": "geo",
+			"app/old-source.go":      "left from a git checkout",
 		},
 		script:  "scripts/run-lists.sh",
 		retired: "old_release.json",
 	}
 }
 
-// sharedEnv: binaries in bin/, one .env for all services, config files in the root.
+// sharedEnv: units with their own names, one .env for all services, config files in the root.
 func sharedEnv() shape {
 	return shape{
 		cfg: Config{
-			SSH: "app-b", Base: "/srv/app-b", Branch: "main", Doc: "docs/deploy.md",
-			Test: []string{"make", "test"}, StampVar: "example.com/app/buildinfo.stamp", Marker: "APP_B_COMMIT:",
-			BinDir:   "bin",
+			Name: "app-b", SSH: "app-b", Test: []string{"make", "test"},
 			Binaries: []string{"cmd/auth-server", "cmd/web-server"},
 			Services: []Service{
 				{Bin: "web-server", Unit: "app-b-web", Port: 8201}, {Bin: "auth-server", Unit: "app-b-auth", Port: 8202, Path: "/health"},
 			},
-			ConfigFiles:  []string{"app.json", "signing_key"},
-			ConfigDirs:   []string{"nginx/", "systemd/", "scripts/host/"},
-			Retired:      []string{"old.json"},
-			EnvFiles:     []EnvFile{{Path: ".env", Keys: []string{"db_dsn", "jwt_secret"}}},
-			InstallUnits: "systemd/install.sh",
-			NginxDir:     "nginx/",
-			Reminders:    []Reminder{{[]string{"nginx/"}, "reload nginx"}},
+			ConfigFiles: []string{"app.json", "signing_key"},
+			ConfigDirs:  []string{"nginx/", "systemd/", "scripts/host/"},
+			Retired:     []string{"old.json"},
+			EnvFiles:    []EnvFile{{Path: ".env", Keys: []string{"db_dsn", "jwt_secret"}}},
+			Reminders:   []Reminder{{[]string{"nginx/"}, "reload nginx"}},
 			Check: func(s Server) error {
 				out, err := s.Read("look for .env_local", "if test -e .env_local; then echo yes; fi")
 				if err == nil && out != "" {
@@ -160,7 +152,13 @@ func forShapes(t *testing.T, test func(t *testing.T, s shape)) {
 	for name, s := range shapes {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			test(t, s())
+			s := s()
+			cfg, err := s.cfg.complete()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.cfg = *cfg
+			test(t, s)
 		})
 	}
 }
@@ -263,7 +261,7 @@ func (r *fakeRemote) Procs() ([]proc, error) {
 func (r *fakeRemote) Exe(pid int) (string, string, error) {
 	for _, svc := range r.cfg.Services {
 		if p := r.procs[svc.Unit]; p != nil && p.PID == pid && svc.Unit != r.gone {
-			return "/srv/" + r.cfg.bin(svc.Bin), r.running[pid], nil
+			return "/srv/" + bin(svc.Bin), r.running[pid], nil
 		}
 	}
 	return "", "", errors.New("no such pid")
@@ -315,7 +313,7 @@ func (r *fakeRemote) Restart() error {
 	}
 	var bins []string
 	for _, svc := range r.cfg.Services {
-		bins = append(bins, r.cfg.bin(svc.Bin))
+		bins = append(bins, bin(svc.Bin))
 	}
 	commits, err := r.Commits(bins)
 	if err != nil {
@@ -333,7 +331,7 @@ func (r *fakeRemote) Restart() error {
 			r.procs[svc.Unit] = &proc{Name: svc.Unit, Status: "not-found"}
 		default:
 			r.procs[svc.Unit] = &proc{Name: svc.Unit, PID: pid, Status: "running", Enabled: "enabled"}
-			r.running[pid] = commits[r.cfg.bin(svc.Bin)]
+			r.running[pid] = commits[bin(svc.Bin)]
 		}
 	}
 	return nil
@@ -352,7 +350,7 @@ type world struct {
 func (s shape) release(sha string, config map[string]string) []File {
 	var files []File
 	for _, dir := range s.cfg.Binaries {
-		files = append(files, File{Path: s.cfg.bin(path.Base(dir)), Exec: true, Data: []byte("\x7fELF" + s.cfg.Marker + sha + "\x00")})
+		files = append(files, File{Path: bin(path.Base(dir)), Exec: true, Data: []byte("\x7fELF" + marker + sha + "\x00")})
 	}
 	for p, data := range config {
 		files = append(files, File{Path: p, Exec: strings.HasSuffix(p, ".sh"), Data: []byte(data)})
@@ -365,7 +363,7 @@ func sum(data string) string {
 	return hex.EncodeToString(s[:])
 }
 
-// listOf is the DeployedList after a complete deploy of files.
+// listOf is the deployedList after a complete deploy of files.
 func listOf(files []File) string {
 	var lines []string
 	for _, f := range files {
@@ -436,7 +434,7 @@ func newWorld(t *testing.T, s shape) *world {
 	for p, data := range s.own {
 		put(t, cfg.Base, p, data, 0o600)
 	}
-	put(t, cfg.Base, cfg.DeployedList, listOf(filesA), 0o644)
+	put(t, cfg.Base, deployedList, listOf(filesA), 0o644)
 
 	out := &bytes.Buffer{}
 	l := &fakeLocal{}
