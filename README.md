@@ -72,16 +72,17 @@ nginx/                       or set NoNginx
 docs/deploy.md               your own deploy document
 ```
 
-`systemd/install.sh`, the same for every project. It installs every `.service` file beside it:
+`systemd/install.sh`, the same for every project. It installs every `.service` and `.timer` file beside it:
 
 ```sh
 #!/bin/bash
 # Runs as root on every deploy. It must not start or restart a service.
 set -euo pipefail
 cd "$(dirname "$0")"
+shopt -s nullglob
 
 changed=
-for unit in *.service; do
+for unit in *.service *.timer; do
   if ! cmp -s "$unit" "/etc/systemd/system/$unit"; then
     install -m 0644 "$unit" "/etc/systemd/system/$unit"
     changed=1
@@ -92,12 +93,16 @@ if [ -n "$changed" ]; then
 fi
 ```
 
+It never removes a unit. When one is gone from the repository, a person runs `sudo systemctl disable --now <unit>` on the server, deletes the file in `/etc/systemd/system` and runs `sudo systemctl daemon-reload`.
+
 `systemd/app-a-web.service`:
 
 ```ini
 [Unit]
 Description=app-a web
 After=network.target
+# Never give up, for example while the database is still starting.
+StartLimitIntervalSec=0
 
 [Service]
 # The user of SSH, or a deploy cannot see which commit runs.
@@ -133,21 +138,29 @@ go run ./cmd/deploy status             # the commit of every service, running an
 go run ./cmd/deploy migrate            # Config.Migration; deploy never runs it
 ```
 
-In a Makefile that exports `GOOS` or `GOARCH`, add `unexport GOOS GOARCH`: `go run` must build for your machine.
+`go run` must build for your machine. In a Makefile that exports `GOOS` or `GOARCH`, take them away for this command: `env -u GOOS -u GOARCH go run ./cmd/deploy deploy`.
 
 ## What a deploy does
 
 1. HEAD must be `origin/<Branch>` and the working tree clean. The commit is exported to a temporary directory; `Test` and the build (linux/amd64, without cgo) run there. The export has no `.git`. If a test fails, the server is not contacted.
 2. It locks `Base` on the server with `flock`, then only reads: the settings are there, every unit is `enabled`, `Check` passes, nobody changed a config file by hand, `nginx -t` passes. If not, it stops and the server is unchanged. One exception: when `nginx -t` fails and this commit changes `NginxDir`, it goes on, since that may be the repair.
-3. It uploads to `bin/deploy-new`, then replaces the files that differ, each with one rename, and deletes the ones that are gone from the repository.
+3. It uploads to `bin/deploy-new`, keeps the files it is about to change in `bin/deploy-prev`, then replaces the files that differ, each with one rename, and deletes the ones that are gone from the repository.
 4. `nginx -t` again, `systemd/install.sh`, and a restart of all services.
 5. Every service must answer 200, not restart for 30 seconds, and run this commit.
 
-**When a check after the restart fails**, the new version stays. The command says why, lists the running and the on-disk commit of every service, and exits non-zero. Fix or `git revert`, push, and deploy again. After a lost connection, run it again: it finishes the job, with the same commit or another one.
+**When a check after the files were replaced fails**, the last good version comes back: `nginx -t`, the install script, the restart and the checks of step 5 all count. The deploy puts the old files and the old list back, runs the old `systemd/install.sh`, restarts the services and checks them like in step 5. It says why it failed, shows the commit of every service before and after, and exits non-zero. Fix or `git revert`, push, and deploy again.
+
+- **The database does not go back.** A migration must also work with the version before it.
+- **What the deploy did not put there does not go back**, like env files. If nginx was reloaded by hand meanwhile, reload it again.
+- **The new version stays** when there is nothing complete to go back to: on the first deploy, when no service had its binary in `bin/`, when there was no `systemd/install.sh`, or when the deploy changed no file.
+- **Nothing is replaced** when someone edited one of the files in between. The command names it, and the new version stays.
+- **If the old version fails, too**, its files stay in place and the command shows both reasons.
+
+**After a lost connection**, run it again: it finishes the job, with the same commit or another one. If that one fails its checks, the version from before the interrupted deploy comes back.
 
 ## Files on the server
 
-Only these are ever written or deleted: the `Binaries` in `bin/`, `ConfigFiles`, everything under `ConfigDirs`, and `Retired`. Never these, wherever they are: `.env*` (except `.env.example`), `logs`, and what `Keep` reports. Any other file is left alone, too. The tool's own directories `bin/deploy-new` and `bin/migrate-tmp` are emptied on every run: keep nothing there.
+Only these are ever written or deleted: the `Binaries` in `bin/`, `ConfigFiles`, everything under `ConfigDirs`, and `Retired`. Never these, wherever they are: `.env*` (except `.env.example`), `logs`, and what `Keep` reports. Any other file is left alone, too. The tool's own directories `bin/deploy-new`, `bin/deploy-prev` and `bin/migrate-tmp` are emptied: keep nothing there. `bin/deploy-prev` is there only while a deploy is not finished. Do not delete it: it is the way back.
 
 `bin/deployed-files` lists what deploys have put there: one line for each file, the path and the sha256 of its content. Only a deploy writes it.
 
@@ -207,7 +220,7 @@ Scripts in `Check` and `Migration` are sent as they are. Other settings are chec
 1. On the server: create `Base`, owned by the user of `SSH`, and the env files in it. Copy each unit to `/etc/systemd/system`, then `sudo systemctl daemon-reload` and `sudo systemctl enable app-a-web`: without `--now`, since the binary is not there yet. The tool never enables or disables a unit, and refuses to deploy while one is not enabled.
 2. Create `bin/deployed-files`:
    - Nothing there yet: an empty file.
-   - Files from another tool or a checkout: compare the config files with the repository first. When they are as they should be, write one line for each, in `Base`:
+   - Files from another tool or a checkout: compare the config files with the repository first. When they are as they should be, write one line for each, in `Base`. Put your own `ConfigFiles` and `ConfigDirs` in place of `app.json`, `nginx` and `systemd`:
 
      ```sh
      for p in app.json $(find nginx systemd -type f); do
@@ -217,6 +230,8 @@ Scripts in `Check` and `Migration` are sent as they are. Other settings are chec
 
      Leave out files that are not in the repository: a listed file that the commit does not have gets deleted.
 3. Run `status`, then `--dry-run deploy`, then `deploy`.
+
+**Services that already run under something else**, like pm2, hold the ports until they are stopped. Do steps 1 to 3 up to the dry run while they run. Then stop them, make sure they do not come back at boot, and run `deploy` right away: the services are down until it is done, tests and build included. Remove the old deploy command in the same commit, or make it call this one: it does not know the lock, and two deploys at once can overwrite each other.
 
 **A new service** needs its unit installed and enabled by a person before the deploy that brings it.
 

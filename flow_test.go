@@ -86,7 +86,7 @@ func newFlow(t *testing.T, s shape) *flow {
 	stub("ssh", "echo ssh >>"+dir+"/contacts\nfor script; do :; done\nexec bash -c \"$script\"\n")
 	stub("sudo", "shift\nexec \"$@\"\n")
 	stub("nginx", "exit 0\n")
-	stub("curl", "printf 200\n")
+	stub("curl", "if grep -q unhealthy nginx/example.com; then printf 502; else printf 200; fi\n")
 	stub("systemctl", "case $1 in\nshow) "+show+";;\nrestart) mkdir -p "+dir+"/running; cp "+binDir+"/* "+dir+"/running/ 2>/dev/null; true;;\n*) echo \"unexpected systemctl $*\"; exit 1;;\nesac\n")
 	stub("readlink", "pid=${1#/proc/}; case ${pid%/exe} in\n"+exes+"esac\ncd -P "+f.cfg.Base+"/${p%/*} && echo \"$(pwd -P)/${p##*/}\"\n") // the real path, as Linux gives it
 	real, err := exec.LookPath("grep")
@@ -259,6 +259,27 @@ func TestFlowMigrate(t *testing.T) {
 	}
 	if !maps.Equal(before, tree(t, f.cfg.Base)) {
 		t.Error("files left behind or changed")
+	}
+}
+
+// The new version answers 502: the real scripts put the old one back.
+func TestFlowRollback(t *testing.T) {
+	f := newFlow(t, sharedEnv())
+	d := f.deployer(t)
+	if err := d.Deploy(); err != nil {
+		t.Fatalf("%v\n%s", err, &f.out)
+	}
+	good := git1(t, f.repo, "rev-parse", "HEAD")
+	before := tree(t, f.cfg.Base)
+	put(t, f.repo, "nginx/example.com", "unhealthy", 0o644)
+	put(t, f.repo, "nginx/added.conf", "added", 0o644)
+	f.push(t)
+	wantErr(t, d.Deploy(), "已換回前一版，服務正常")
+	if !maps.Equal(before, tree(t, f.cfg.Base)) {
+		t.Error("files differ from the previous version")
+	}
+	if _, commit, err := d.remote.Exe(100); err != nil || commit != good {
+		t.Errorf("runs %q %v, want %s", commit, err, good)
 	}
 }
 

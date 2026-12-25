@@ -66,8 +66,8 @@ func (d *deployer) checkLocal() (string, error) {
 	return head, nil
 }
 
-// Deploy never puts an old version back: when a check fails after the files
-// were replaced, it says why and leaves the server as it is.
+// Deploy puts the last good version back when a check fails after the files
+// were replaced. An interrupted swap is left for the next deploy to finish.
 func (d *deployer) Deploy() error {
 	sha, err := d.checkLocal()
 	if err != nil {
@@ -122,15 +122,81 @@ func (d *deployer) Deploy() error {
 		return d.failed(fmt.Errorf("%v（可能只換了一部分，服務還沒重啟；直接重跑會接著做完）", err))
 	}
 	d.logf("裝 systemd unit、重啟 %s", strings.Join(names, "、"))
-	nginxErr := d.nginxTest() // nginx keeps running its old config, so the restart still goes ahead
-	if err := d.remote.Restart(); err != nil {
-		return d.failed(errors.Join(nginxErr, err))
+	if err := d.activate(sha); err != nil {
+		return d.rollback(s, err)
 	}
-	if err := errors.Join(nginxErr, d.probe(sha)); err != nil {
-		return d.failed(err)
+	if err := d.remote.Accept(); err != nil {
+		return fmt.Errorf("新版 %s 正常，但清不掉 %s：%v\n請重跑一次，否則下次部署失敗時會換回更早的版本", short(sha), prevDir, err)
 	}
 	d.logf("✅ 正在跑 %s", short(sha))
 	return nil
+}
+
+// activate starts the files that Swap put in place and checks them.
+func (d *deployer) activate(sha string) error {
+	if err := d.nginxTest(); err != nil {
+		return err
+	}
+	if err := d.remote.Restart(); err != nil {
+		return err
+	}
+	want := map[string]string{}
+	for _, svc := range d.cfg.Services {
+		want[svc.Bin] = sha
+	}
+	return d.probe(d.cfg.Services, want)
+}
+
+// rollback puts the last good version back after cause. s is the swap that
+// brought the new one. It always returns an error: the deploy did fail.
+func (d *deployer) rollback(s swap, cause error) error {
+	prev, err := d.remote.Previous()
+	if err != nil {
+		return d.failed(fmt.Errorf("%v\n讀不到前一版：%v", cause, err))
+	}
+	had := func(p string) bool {
+		_, live := s.Live[p]
+		return slices.Contains(prev.Files, p) || live && !slices.Contains(prev.Absent, p)
+	}
+	// A service that this deploy brings has nothing to go back to.
+	services := slices.DeleteFunc(slices.Clone(d.cfg.Services), func(svc Service) bool { return !had(bin(svc.Bin)) })
+	switch {
+	case len(prev.Files)+len(prev.Absent) == 0:
+		return d.failed(fmt.Errorf("%v\n這次沒有換任何檔案，沒有前一版可以換回", cause))
+	case len(services) == 0 || !had(installUnits):
+		return d.failed(fmt.Errorf("%v\n伺服器上沒有完整的前一版可以換回", cause))
+	}
+
+	d.logf("❌ %v\n換回前一版。失敗時的狀態：", cause)
+	if err := d.table(); err != nil {
+		d.logf("有些狀態查不到：%v", err)
+	}
+	if err := d.remote.Restore(prev, s); err != nil {
+		return d.failed(fmt.Errorf("%v\n換回前一版時停下：%v", cause, err))
+	}
+	d.logf("檔案已換回，前面 👉 的提醒不用做；已經做了的要再做一次")
+
+	var paths []string
+	for _, svc := range services {
+		paths = append(paths, bin(svc.Bin))
+	}
+	errs := []error{d.nginxTest(), d.remote.Restart()}
+	commits, err := d.remote.Commits(paths)
+	if errs = append(errs, err); err == nil {
+		want := map[string]string{}
+		for _, svc := range services {
+			want[svc.Bin] = commits[bin(svc.Bin)]
+		}
+		errs = append(errs, d.probe(services, want))
+	}
+	tableErr := d.table()
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("%v\n檔案已換回前一版，但它也有問題，要由人處理：\n%v\n見 %s", cause, err, d.cfg.Doc)
+	}
+	if tableErr != nil {
+		d.logf("有些狀態查不到：%v", tableErr)
+	}
+	return fmt.Errorf("%v\n部署失敗，已換回前一版，服務正常。資料庫不會跟著還原。修好後 push 再部署，見 %s", cause, d.cfg.Doc)
 }
 
 // lock keeps other deploys out, then looks at the branch again: building
@@ -361,11 +427,11 @@ const (
 	stableTime = 30 * time.Second
 )
 
-// probe checks every service and reports all that fail: the health path answers 200,
+// probe checks services, whose commits should be want (by Bin), and reports all that fail: the health path answers 200,
 // then no restart for a while, then the running commit.
-func (d *deployer) probe(want string) error {
+func (d *deployer) probe(services []Service, want map[string]string) error {
 	var errs []error
-	for _, svc := range d.cfg.Services {
+	for _, svc := range services {
 		if err := d.ping(svc); err != nil {
 			errs = append(errs, err)
 		}
@@ -379,8 +445,8 @@ func (d *deployer) probe(want string) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
-	for _, svc := range d.cfg.Services {
-		if err := d.stable(svc, findProc(before, svc.Unit), findProc(after, svc.Unit), want); err != nil {
+	for _, svc := range services {
+		if err := d.stable(svc, findProc(before, svc.Unit), findProc(after, svc.Unit), want[svc.Bin]); err != nil {
 			errs = append(errs, err)
 		}
 	}

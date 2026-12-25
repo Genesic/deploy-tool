@@ -19,6 +19,7 @@ const (
 	binDir       = "bin"                      // where the binaries go
 	deployedList = binDir + "/deployed-files" // see type deployed
 	stageDir     = binDir + "/deploy-new"     // holds a full upload, before any file is replaced
+	prevDir      = binDir + "/deploy-prev"    // the last version that passed the checks, see type previous
 	migrateDir   = binDir + "/migrate-tmp"
 	installUnits = "systemd/install.sh" // installs the systemd units; run as root, must not start a service
 
@@ -209,7 +210,7 @@ func (c Config) complete() (*Config, error) {
 			check(envKey.MatchString(k), "%s 的 key %q", e.Path, k)
 		}
 	}
-	for _, p := range []string{deployedList, stageDir, migrateDir} {
+	for _, p := range []string{deployedList, stageDir, prevDir, migrateDir} {
 		check(!c.protected(p), "工具要寫 %s，但它是伺服器自己的檔案", p)
 	}
 	check(c.isConfig(installUnits) && c.managed(installUnits), "%s 要在 ConfigFiles 或 ConfigDirs 裡", installUnits)
@@ -263,7 +264,7 @@ func (c *Config) managed(p string) bool {
 
 // toolOwned: the tool keeps p for itself, so it is never a file of a deploy.
 func toolOwned(p string) bool {
-	return p == deployedList || hasPrefix(p+"/", []string{stageDir + "/", migrateDir + "/"})
+	return p == deployedList || hasPrefix(p+"/", []string{stageDir + "/", prevDir + "/", migrateDir + "/"})
 }
 
 // protected: p belongs to the server, whatever the other settings say.

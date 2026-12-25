@@ -82,6 +82,9 @@ type Remote interface {
 	Upload(files []File) error
 	Swap(s swap) error // errChanged when the server is no longer as in s.Live and s.Blocking, or errLockLost; then nothing changed
 	Restart() error
+	Accept() error // the new version is good: forget the previous one
+	Previous() (previous, error)
+	Restore(prev previous, s swap) error // errors like Swap
 	Migrate(m *Migration, files []File) error
 }
 
@@ -462,24 +465,15 @@ func (h host) Swap(s swap) error {
 
 	// Uploading takes a while: look again that nobody edited a config file. This
 	// is for all of them, also those that stay as they are or were not there.
-	b.WriteString("changed=\n")
-	b.WriteString(`same() { s=-; if test -f "$1"; then s=$(sha256sum <"$1"); s=${s%% *}; fi; test "$s" = "$2" || changed="$changed $1"; }` + "\n")
-	for _, p := range s.listed() {
-		if h.cfg.isBin(p) {
-			continue
-		}
-		sum := "-"
+	b.WriteString(h.sameScript(s.listed(), func(p string) string {
 		if l, ok := s.Live[p]; ok {
-			sum = l.sum
+			return l.sum
 		}
-		fmt.Fprintf(&b, "same %s %s\n", p, sum)
-	}
-	again := func(script string, found []string) {
-		fmt.Fprintf(&b, "now=$(\n%s\n)\ntest \"$now\" = '%s' || changed=\"$changed \"$(echo \"$now\" | tr '\\n' ' ')\n", script, strings.Join(found, "\n"))
-	}
-	again(linksScript(append(s.listed(), deployedList)), nil)
-	again(blockingScript(s.paths()), s.Blocking)
-	fmt.Fprintf(&b, `if test -n "$changed"; then echo "剛被改過：$changed"; rm -rf %s; exit %d; fi`+"\n", stageDir, changedExit)
+		return "-"
+	}))
+	b.WriteString(againScript(blockingScript(s.paths()), s.Blocking))
+	b.WriteString(stopScript("rm -rf " + stageDir))
+	b.WriteString(saveScript(s.paths()))
 
 	list := func(m deployed) {
 		b.WriteString(`printf '%s\n'`)
@@ -494,20 +488,17 @@ func (h host) Swap(s swap) error {
 	list(both)
 	// Deletes first: a file may become a directory, or the other way round.
 	for _, p := range s.Delete {
-		fmt.Fprintf(&b, "rm -f %s\n", p)
-		if dir := path.Dir(p); dir != "." {
-			fmt.Fprintf(&b, "rmdir -p %s 2>/dev/null || true\n", dir)
-		}
+		b.WriteString(removeScript(p))
 	}
 	for _, p := range s.Put {
-		// An interrupted swap may have left empty directories where p goes.
-		fmt.Fprintf(&b, "if test -d %[1]s; then find %[1]s -type d -empty -delete; fi\n", p)
-		fmt.Fprintf(&b, "mkdir -p %s\n", path.Dir(p))
-		fmt.Fprintf(&b, "test ! -d %[2]s; mv -f %[1]s/%[2]s %[2]s\n", stageDir, p)
+		b.WriteString(moveScript(stageDir+"/"+p, p))
 	}
 	list(s.After)
 	fmt.Fprintf(&b, "rm -rf %s\n", stageDir)
-	err := h.change("換檔", b.String(), nil)
+	return swapError(h.change("換檔", b.String(), nil))
+}
+
+func swapError(err error) error {
 	if se := (stepError{}); errors.As(err, &se) {
 		switch se.code {
 		case changedExit:
@@ -517,6 +508,121 @@ func (h host) Swap(s swap) error {
 		}
 	}
 	return err
+}
+
+// sameScript collects in $changed the config files whose sum is not want ("-"
+// for none), and every link.
+func (h host) sameScript(paths []string, want func(p string) string) string {
+	var b strings.Builder
+	b.WriteString("changed=\n")
+	b.WriteString(`same() { s=-; if test -f "$1"; then s=$(sha256sum <"$1"); s=${s%% *}; fi; test "$s" = "$2" || changed="$changed $1"; }` + "\n")
+	for _, p := range paths {
+		if !h.cfg.isBin(p) {
+			fmt.Fprintf(&b, "same %s %s\n", p, want(p))
+		}
+	}
+	b.WriteString(againScript(linksScript(append(slices.Clone(paths), deployedList)), nil))
+	return b.String()
+}
+
+// againScript adds to $changed when script no longer prints found.
+func againScript(script string, found []string) string {
+	return fmt.Sprintf("now=$(\n%s\n)\ntest \"$now\" = '%s' || changed=\"$changed \"$(echo \"$now\" | tr '\\n' ' ')\n", script, strings.Join(found, "\n"))
+}
+
+// stopScript cleans up and ends when something is in $changed.
+func stopScript(cleanUp string) string {
+	return fmt.Sprintf(`if test -n "$changed"; then echo "剛被改過：$changed"; %s; exit %d; fi`+"\n", cleanUp, changedExit)
+}
+
+// previous is what prevDir holds: how the files that deploys replaced since the
+// last good version were in it. Swap adds a path only the first time, so after
+// interrupted deploys it is still the version that passed the checks, never a
+// mix. It is gone once a deploy passes them or the files are back.
+type previous struct {
+	Files  []string // kept in prevDir/files
+	Absent []string // not there in that version
+}
+
+// saveScript copies what is at paths to prevDir, before anything is replaced.
+func saveScript(paths []string) string {
+	return fmt.Sprintf(`prev=%s
+mkdir -p $prev/files; touch $prev/absent
+if ! test -f $prev/list; then cp -p %s $prev/.tmp; mv -f $prev/.tmp $prev/list; fi
+for p in %s; do
+if test -f "$prev/files/$p" || grep -qxF -e "$p" $prev/absent; then continue; fi
+if test -f "$p"; then
+	case $p in (*/*) mkdir -p "$prev/files/${p%%/*}";; esac
+	cp -p "$p" $prev/.tmp; mv -f $prev/.tmp "$prev/files/$p"
+else echo "$p" >>$prev/absent
+fi
+done
+`, prevDir, deployedList, strings.Join(paths, " "))
+}
+
+// dropPrevious takes prevDir away with one rename: a part of it must not pass for a version.
+const dropPrevious = "rm -rf " + stageDir + "; mv " + prevDir + " " + stageDir + "; rm -rf " + stageDir + "\n"
+
+// Accept makes the version that is in place the last good one.
+func (h host) Accept() error { return h.change("清掉前一版", dropPrevious, nil) }
+
+func (h host) Previous() (previous, error) {
+	out, err := h.Read("read "+prevDir, "cd "+prevDir+" && sed 's/^/- /' absent && cd files && find . -type f | sed 's#^[.]/#+ #'")
+	var prev previous
+	for line := range lines(out) {
+		if p, ok := strings.CutPrefix(line, "+ "); ok {
+			prev.Files = append(prev.Files, p)
+		} else {
+			prev.Absent = append(prev.Absent, strings.TrimPrefix(line, "- "))
+		}
+	}
+	slices.Sort(prev.Files)
+	return prev, err
+}
+
+// Restore puts prev back in place of what s brought. Like Swap, it changes
+// nothing when somebody edited one of the files meanwhile, replaces each file
+// with one rename, and keeps both versions in the list until it is done.
+func (h host) Restore(prev previous, s swap) error {
+	paths := slices.Concat(prev.Files, prev.Absent)
+	for _, p := range paths {
+		if !h.cfg.managed(p) {
+			return fmt.Errorf("refusing remote path %q", p)
+		}
+	}
+	var b strings.Builder
+	b.WriteString(h.sameScript(paths, func(p string) string {
+		if sums := s.After[p]; sums != nil {
+			return sums[0]
+		}
+		return "-"
+	}))
+	b.WriteString(stopScript(":"))
+	fmt.Fprintf(&b, "cat %[1]s %[2]s/list >%[2]s/.tmp; mv -f %[2]s/.tmp %[1]s\n", deployedList, prevDir)
+	for _, p := range prev.Absent {
+		b.WriteString(removeScript(p))
+	}
+	for _, p := range prev.Files {
+		fmt.Fprintf(&b, "cp -p %[1]s/files/%[2]s %[1]s/.tmp\n", prevDir, p)
+		b.WriteString(moveScript(prevDir+"/.tmp", p))
+	}
+	fmt.Fprintf(&b, "cp -p %[2]s/list %[2]s/.tmp; mv -f %[2]s/.tmp %[1]s\n", deployedList, prevDir)
+	b.WriteString(dropPrevious)
+	return swapError(h.change("換回前一版", b.String(), nil))
+}
+
+func removeScript(p string) string {
+	script := fmt.Sprintf("rm -f %s\n", p)
+	if dir := path.Dir(p); dir != "." {
+		script += fmt.Sprintf("rmdir -p %s 2>/dev/null || true\n", dir)
+	}
+	return script
+}
+
+// moveScript puts the file from at p. An interrupted swap may have left empty
+// directories there.
+func moveScript(from, p string) string {
+	return fmt.Sprintf("if test -d %[1]s; then find %[1]s -type d -empty -delete; fi\nmkdir -p %[2]s\ntest ! -d %[1]s; mv -f %[3]s %[1]s\n", p, path.Dir(p), from)
 }
 
 // Migrate runs m.Script with files in a directory that is gone afterwards,

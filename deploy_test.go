@@ -262,44 +262,211 @@ func TestUnitNotEnabled(t *testing.T) {
 	})
 }
 
+// wantRolledBack: Deploy fails with part, and the server is as it was before.
+func (w *world) wantRolledBack(t *testing.T, before map[string]string, part string) {
+	t.Helper()
+	err := w.Deploy()
+	wantErr(t, err, part)
+	wantErr(t, err, "已換回前一版，服務正常")
+	if after := w.tree(t); !maps.Equal(before, after) {
+		t.Errorf("%s: files differ from the previous version", part)
+	}
+	for _, svc := range w.cfg.Services {
+		if p := w.r.procs[svc.Unit]; w.r.running[p.PID] != shaA {
+			t.Errorf("%s: %s runs %s", part, svc.Unit, w.r.running[p.PID])
+		}
+	}
+}
+
 // A failed check after the swap: non-zero, the reason, every service's commit,
-// and the new files stay.
+// and the previous version is back.
 func TestFailedChecks(t *testing.T) {
 	forShapes(t, func(t *testing.T, s shape) {
 		a, b := s.cfg.Services[0].Unit, s.cfg.Services[1].Unit
-		pathB := s.cfg.Services[1].Path
-		if pathB == "" {
-			pathB = "/ping"
-		}
 		for part, set := range map[string]func(*world){
-			b + "：" + pathB + " 回 502":          func(w *world) { w.r.bad = b },
-			a + "：一直重啟（30 秒內 restart 1→2）":      func(w *world) { w.r.crash = a },
-			b + "：正在跑 aaaa":                     func(w *world) { w.r.stuck = b },
-			"systemctl failed":                  func(w *world) { w.r.restartErr = errors.New("systemctl failed") },
-			a + "：systemd 狀態是 \"auto-restart\"": func(w *world) { w.r.down = a },
-			b + "：systemd 狀態是 \"not-found\"":    func(w *world) { w.r.missing = b },
-			"bad new nginx":                     func(w *world) { w.r.nginx = []error{nil, errors.New("bad new nginx")} },
+			b + "：" + s.cfg.Services[1].Path + " 回 502": func(w *world) { w.r.bad = b },
+			a + "：一直重啟（30 秒內 restart 1→2）":              func(w *world) { w.r.crash = a },
+			b + "：正在跑 aaaa":                             func(w *world) { w.r.stuck = b },
+			"systemctl failed":                          func(w *world) { w.r.restartErr = errors.New("systemctl failed") },
+			a + "：systemd 狀態是 \"auto-restart\"":         func(w *world) { w.r.down = a },
+			b + "：systemd 狀態是 \"not-found\"":            func(w *world) { w.r.missing = b },
+			"bad new nginx":                             func(w *world) { w.r.nginx = []error{nil, errors.New("bad new nginx")} },
 		} {
 			w := newWorld(t, s)
+			before := w.tree(t)
 			set(w)
-			err := w.Deploy()
-			wantErr(t, err, part)
-			wantErr(t, err, "沒有換回舊版")
-			w.wantDeployed(t)
-			if n := strings.Count(fmt.Sprint(w.r.steps), "restart "); n != 1 {
+			w.wantRolledBack(t, before, part)
+			restarts := 2
+			if part == "bad new nginx" {
+				restarts = 1 // the new version never started
+			}
+			if n := strings.Count(fmt.Sprint(w.r.steps), "restart "); n != restarts {
 				t.Errorf("%s: %d restarts", part, n)
 			}
-			for _, svc := range w.cfg.Services {
-				if !strings.Contains(w.out.String(), " "+svc.Bin+" ") || !strings.Contains(w.out.String(), "disk="+shaB[:12]+" running=") {
+			for _, sha := range []string{shaB, shaA} { // when it failed, and after
+				if !strings.Contains(w.out.String(), "disk="+sha[:12]+" running=") {
 					t.Errorf("%s: no status in the output:\n%s", part, w.out)
 				}
 			}
+			w.mustDeploy(t) // nothing is in the way of the next one
 		}
 	})
 }
 
-// A bad nginx file stays on the server, so the next deploy finds nginx -t
-// failing already. The commit that repairs it must still get through.
+// The cause is not in the new version: the old one fails, too, and both are told.
+func TestPreviousVersionFailsToo(t *testing.T) {
+	w := newWorld(t, sharedEnv())
+	before := w.tree(t)
+	w.r.bad, w.r.sticky = "app-b-web", true
+	err := w.Deploy()
+	wantErr(t, err, "已換回前一版，但它也有問題")
+	if n := strings.Count(fmt.Sprint(err), "app-b-web：/ping"); n != 2 {
+		t.Errorf("the failure is named %d times: %v", n, err)
+	}
+	if !maps.Equal(before, w.tree(t)) {
+		t.Error("files differ from the previous version")
+	}
+}
+
+// Nothing complete was there before: the new version stays, and the next
+// deploy still knows that it has nothing to go back to.
+func TestNoPreviousVersion(t *testing.T) {
+	forShapes(t, func(t *testing.T, s shape) {
+		for name, remove := range map[string]func(*world){
+			"no binaries": func(w *world) {
+				for _, svc := range w.cfg.Services {
+					w.remove(t, bin(svc.Bin))
+				}
+			},
+			"no install script": func(w *world) { w.remove(t, installUnits) },
+		} {
+			w := newWorld(t, s)
+			remove(w)
+			w.r.bad = w.cfg.Services[0].Unit
+			for range 2 {
+				wantErr(t, w.Deploy(), "沒有完整的前一版")
+				if slices.Contains(w.r.steps, "restore") || !strings.Contains(w.tree(t)[bin(w.cfg.Services[0].Bin)], shaB) {
+					t.Errorf("%s: the new version did not stay: %v", name, w.r.steps)
+				}
+			}
+			w.r.bad = ""
+			w.mustDeploy(t)
+		}
+	})
+}
+
+// The commit that runs already fails when it is deployed again.
+func TestSameCommitFails(t *testing.T) {
+	w := newWorld(t, sharedEnv())
+	w.mustDeploy(t)
+	w.r.bad = "app-b-web"
+	wantErr(t, w.Deploy(), "沒有前一版可以換回")
+	w.r.bad = ""
+	w.mustDeploy(t)
+}
+
+// A service that is new in this commit goes away; the others go back.
+func TestRollBackNewService(t *testing.T) {
+	w := newWorld(t, sharedEnv())
+	w.remove(t, "bin/auth-server")
+	before := w.tree(t)
+	w.r.bad = "app-b-auth"
+	wantErr(t, w.Deploy(), "已換回前一版，服務正常")
+	if !maps.Equal(before, w.tree(t)) {
+		t.Error("files differ from the previous version")
+	}
+}
+
+// Interrupted deploys never passed the checks: a rollback goes past them.
+func TestRollBackPastInterruption(t *testing.T) {
+	forShapes(t, func(t *testing.T, s shape) {
+		for _, cut := range []int{0, 1, 5, lastList} {
+			w := newWorld(t, s)
+			before := w.tree(t)
+			w.checkOut(shaC, with(w.configB, map[string]string{"nginx/example.com": "never good", "nginx/only-in-c": "c"}))
+			_, restore := w.cutSwap(cut)
+			wantErr(t, w.Deploy(), "重跑會接著做完")
+			restore()
+			w.checkOut(shaB, w.configB)
+			w.r.bad = w.cfg.Services[0].Unit
+			w.wantRolledBack(t, before, " 回 502")
+		}
+	})
+}
+
+// An edit made while the new version was being checked is not lost.
+func TestEditedBeforeRollback(t *testing.T) {
+	w := newWorld(t, sharedEnv())
+	w.r.bad = "app-b-web"
+	var before map[string]string
+	w.r.restoring = func() {
+		w.put(t, "nginx/example.com", "edited")
+		before = w.tree(t)
+	}
+	wantErr(t, w.Deploy(), errChanged.Error())
+	if !strings.Contains(w.out.String(), "剛被改過： nginx/example.com") || !maps.Equal(before, w.tree(t)) {
+		t.Errorf("not named or files changed:\n%s", w.out)
+	}
+}
+
+// A rollback cut off after any of its lines, while a file becomes a directory
+// or the other way round: the next deploy finishes.
+func TestInterruptedRollback(t *testing.T) {
+	file, dir := map[string]string{"nginx/x": "file"}, map[string]string{"nginx/x/y/z": "dir"}
+	for name, c := range map[string]struct{ from, to map[string]string }{
+		"file to directory": {file, dir}, "directory to file": {dir, file},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := sharedEnv()
+			install := map[string]string{installUnits: "install"}
+			s.configA = with(c.from, install)
+			for cut, done := 1, false; !done; cut++ {
+				w := newWorld(t, s)
+				before := w.tree(t)
+				w.checkOut(shaB, with(c.to, install))
+				w.r.bad = "app-b-web"
+				real, seen := w.r.command, false
+				w.r.command = func(script string, stdin io.Reader) *exec.Cmd {
+					if start := strings.Index(script, "cat "+deployedList+" "+prevDir); start >= 0 {
+						seen = true
+						lines := strings.Split(script[start:], "\n")
+						if done = cut >= len(lines); !done {
+							script = script[:start] + strings.Join(lines[:cut], "\n") + "\nexit 1"
+						}
+					}
+					return real(script, stdin)
+				}
+				err := w.Deploy()
+				if !seen {
+					t.Fatalf("no rollback: %v", err)
+				}
+				if done {
+					wantErr(t, err, "服務正常")
+					if !maps.Equal(before, w.tree(t)) {
+						t.Error("files differ from the previous version")
+					}
+				} else {
+					wantErr(t, err, "換回前一版時停下")
+				}
+				w.r.command = real
+				w.r.bad = ""
+				interrupted := w.snapshot(t)
+				for sha, config := range map[string]map[string]string{shaB: c.to, shaC: c.from} {
+					interrupted()
+					w.checkOut(sha, with(config, install))
+					if err := w.Deploy(); err != nil {
+						t.Fatalf("cut after line %d, then %v: %v", cut, config, err)
+					}
+					w.wantDeployed(t)
+				}
+			}
+		})
+	}
+}
+
+// The server can have a bad nginx file already, from a person or an older
+// tool. The commit that repairs it must still get through.
 func TestRepairNginx(t *testing.T) {
 	for name, broken := range map[string]map[string]string{
 		"file edited":  {"nginx/example.com": "broken"},
@@ -307,12 +474,8 @@ func TestRepairNginx(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			forShapes(t, func(t *testing.T, s shape) {
+				s.configA = with(s.configA, broken)
 				w := newWorld(t, s)
-				w.checkOut(shaB, with(w.configB, broken))
-				wantErr(t, w.Deploy(), "沒有換回舊版")
-				w.wantDeployed(t)
-
-				w.checkOut(shaC, w.configB)
 				w.mustDeploy(t)
 			})
 		})
@@ -508,6 +671,8 @@ func TestLostLock(t *testing.T) {
 			"upload":  func() error { return w.r.host.Upload(w.l.files) },
 			"swap":    func() error { return w.r.host.Swap(s) },
 			"restart": w.r.host.Restart,
+			"accept":  w.r.host.Accept,
+			"restore": func() error { return w.r.host.Restore(previous{Files: []string{"nginx/gone.conf"}}, s) },
 			"migrate": func() error { return w.r.host.Migrate(&Migration{Script: "touch migrated"}, nil) },
 		} {
 			w.out.Reset()
@@ -901,7 +1066,7 @@ func TestManaged(t *testing.T) {
 	}
 	refused := []string{
 		"", ".", "/etc/passwd", "infra/../.env.api", "infra//x", "infra/", "infra/a b", "infra/$(x)", "infra/x\n", "infra/data/x",
-		deployedList, stageDir, "bin/deploy-new/api", "bin/api.prev", "migrations/x.sql", "app/web/x.go",
+		deployedList, stageDir, prevDir + "/files/bin/api", "bin/deploy-new/api", "bin/api.prev", "migrations/x.sql", "app/web/x.go",
 		"tools/lists/main.go", "public/reports", "infra/.env.prod", "nginx/logs/x",
 	}
 	c.Retired = append(c.Retired, deployedList, stageDir, "bin/deploy-new/api", migrateDir+"/x") // not even when a setting names them

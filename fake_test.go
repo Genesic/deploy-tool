@@ -221,6 +221,8 @@ type fakeRemote struct {
 	down       string  // unit that a restart leaves waiting for its next try
 	missing    string  // unit systemd does not know after the restart
 	uploaded   func()  // called at the end of Upload
+	restoring  func()  // called at the start of Restore
+	sticky     bool    // the previous version has the same faults
 	procsErr   error
 	commitsErr error
 	uploadErr  error
@@ -304,6 +306,17 @@ func (r *fakeRemote) Upload(files []File) error {
 func (r *fakeRemote) Swap(s swap) error {
 	r.steps = append(r.steps, "swap")
 	return r.host.Swap(s)
+}
+
+func (r *fakeRemote) Restore(prev previous, s swap) error {
+	r.steps = append(r.steps, "restore")
+	if r.restoring != nil {
+		r.restoring()
+	}
+	if !r.sticky {
+		r.bad, r.crash, r.stuck, r.down, r.missing, r.restartErr = "", "", "", "", "", nil
+	}
+	return r.host.Restore(prev, s)
 }
 
 func (r *fakeRemote) Restart() error {
