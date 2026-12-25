@@ -61,14 +61,16 @@ import "github.com/Genesic/deploy-tool/buildinfo"
 log.Printf("commit %s", buildinfo.Commit())
 ```
 
+`Commit()` returns `""` when a deploy did not build the program, for example under `go run` or in a test. It is not an error.
+
 The files a project needs:
 
 ```
 cmd/deploy/main.go           the settings above
-cmd/web/main.go              one directory for each of Binaries
+cmd/web/main.go              one directory for each of Binaries, see BinaryNames
 systemd/install.sh           required
 systemd/app-a-web.service    one for each service: <Name>-<Bin>, or its Unit
-nginx/                       or set NoNginx
+nginx/                       or set NoNginx if nginx is not there at all
 docs/deploy.md               your own deploy document
 ```
 
@@ -134,33 +136,38 @@ These cannot be set:
 ```sh
 go run ./cmd/deploy deploy             # the pushed branch → the server
 go run ./cmd/deploy --dry-run deploy   # same checks and build; prints the changes instead of making them
-go run ./cmd/deploy status             # the commit of every service, running and on disk
+go run ./cmd/deploy status             # the commit of every service, running and on disk, and the timers
 go run ./cmd/deploy migrate            # Config.Migration; deploy never runs it
 ```
+
+`status` exits non-zero when a row is marked `!`, when something could not be read, or when a timer is not as it should be. It prints the whole table first. A row is marked when a service does not run the binary that is on disk, or when a timer is not installed, enabled and active, or the last run of what it triggers failed. Before the first deploy this is normal.
 
 `go run` must build for your machine. In a Makefile that exports `GOOS` or `GOARCH`, take them away for this command: `env -u GOOS -u GOARCH go run ./cmd/deploy deploy`.
 
 ## What a deploy does
 
-1. HEAD must be `origin/<Branch>` and the working tree clean. The commit is exported to a temporary directory; `Test` and the build (linux/amd64, without cgo) run there. The export has no `.git`. If a test fails, the server is not contacted.
-2. It locks `Base` on the server with `flock`, then only reads: the settings are there, every unit is `enabled`, `Check` passes, nobody changed a config file by hand, `nginx -t` passes. If not, it stops and the server is unchanged. One exception: when `nginx -t` fails and this commit changes `NginxDir`, it goes on, since that may be the repair.
-3. It uploads to `bin/deploy-new`, keeps the files it is about to change in `bin/deploy-prev`, then replaces the files that differ, each with one rename, and deletes the ones that are gone from the repository.
-4. `nginx -t` again, `systemd/install.sh`, and a restart of all services.
-5. Every service must answer 200, not restart for 30 seconds, and run this commit.
+1. HEAD must be `origin/<Branch>` and the working tree clean. Untracked files count, too, like the `.DS_Store` of macOS: put them in `.gitignore`. The commit is exported to a temporary directory; `Test` and the build (linux/amd64, without cgo) run there. The export has no `.git`. If a test fails, the server is not contacted.
+2. It locks `Base` on the server with `flock`, then only reads: the settings are there, every unit is `enabled`, every timer is enabled and active, `Check` passes, nobody changed a config file by hand, `NginxTest` passes. If not, it stops and the server is unchanged. One exception: when `NginxTest` fails and this commit changes `NginxDir`, it goes on, since that may be the repair.
+3. `BeforeSwap` runs, on your machine. If it returns an error, the deploy stops and the server is unchanged.
+4. It uploads to `bin/deploy-new`, keeps the files it is about to change in `bin/deploy-prev`, then replaces the files that differ, each with one rename, and deletes the ones that are gone from the repository.
+5. `NginxTest` again, `systemd/install.sh`, and a restart of all services.
+6. Every service must answer 200, not restart for 30 seconds, and run this commit.
+7. With `NginxReload` set, and a file in `NginxDir` changed since the last good deploy: `NginxTest` once more, then the reload.
+8. `AfterRestart` runs, on your machine.
 
-**When a check after the files were replaced fails**, the last good version comes back: `nginx -t`, the install script, the restart and the checks of step 5 all count. The deploy puts the old files and the old list back, runs the old `systemd/install.sh`, restarts the services and checks them like in step 5. It says why it failed, shows the commit of every service before and after, and exits non-zero. Fix or `git revert`, push, and deploy again.
+**When a check after the files were replaced fails**, the last good version comes back: everything in steps 5 to 8 counts. The deploy puts the old files and the old list back, runs `NginxTest` and the old `systemd/install.sh`, restarts the services, reloads nginx like in step 7, and checks the services like in step 6. `AfterRestart` does not run for the old version, and the message says so. It says why it failed, shows the commit of every service before and after, and exits non-zero. Fix or `git revert`, push, and deploy again.
 
 - **The database does not go back.** A migration must also work with the version before it.
-- **What the deploy did not put there does not go back**, like env files. If nginx was reloaded by hand meanwhile, reload it again.
+- **What the deploy did not put there does not go back**, like env files or what `BeforeSwap` did elsewhere. Without `NginxReload`: if nginx was reloaded by hand meanwhile, reload it again.
 - **The new version stays** when there is nothing complete to go back to: on the first deploy, when no service had its binary in `bin/`, when there was no `systemd/install.sh`, or when the deploy changed no file.
 - **Nothing is replaced** when someone edited one of the files in between. The command names it, and the new version stays.
 - **If the old version fails, too**, its files stay in place and the command shows both reasons.
 
-**After a lost connection**, run it again: it finishes the job, with the same commit or another one. If that one fails its checks, the version from before the interrupted deploy comes back.
+**After a lost connection**, run it again: it finishes the job, with the same commit or another one. If that one fails its checks, the version from before the interrupted deploy comes back. A reload that the interrupted deploy may have missed is made up for, so nginx is sometimes reloaded once more than needed.
 
 ## Files on the server
 
-Only these are ever written or deleted: the `Binaries` in `bin/`, `ConfigFiles`, everything under `ConfigDirs`, and `Retired`. Never these, wherever they are: `.env*` (except `.env.example`), `logs`, and what `Keep` reports. Any other file is left alone, too. The tool's own directories `bin/deploy-new`, `bin/deploy-prev` and `bin/migrate-tmp` are emptied: keep nothing there. `bin/deploy-prev` is there only while a deploy is not finished. Do not delete it: it is the way back.
+Only these are ever written or deleted: the `Binaries` in `bin/`, `ConfigFiles`, everything under `ConfigDirs`, and `Retired`. Never these, wherever they are: `.env*` (except `.env.example`), `logs`, and what `Keep` reports: `Keep` wins over `ConfigDirs`, and a commit that has such a file under one is refused. Any other file is left alone, too. The tool's own directories `bin/deploy-new`, `bin/deploy-prev` and `bin/migrate-tmp` are emptied: keep nothing there. `bin/deploy-prev` is there only while a deploy is not finished. Do not delete it: it is the way back.
 
 `bin/deployed-files` lists what deploys have put there: one line for each file, the path and the sha256 of its content. Only a deploy writes it.
 
@@ -185,30 +192,55 @@ The binaries of the commit are always replaced. Any file in `Retired`, a former 
 | `Base` | the absolute path there; default `/srv/<Name>` |
 | `Branch` | the branch to deploy; default `main` |
 | `Doc` | your own deploy document, named in error messages; default `docs/deploy.md` |
-| `Test` | command and arguments; must pass before anything is built; default `go test ./...` |
+| `Test` | command and arguments; must pass before anything is built; default `go test ./...`. No shell reads it: for several steps, `[]string{"sh", "-c", "make lint && go test ./..."}` |
 | `Binaries` | the main packages. A binary is named after its directory |
+| `BinaryNames` | other names, by directory: `{"auth/cmd": "auth", "web/cmd": "web"}`. `Service.Bin` is this name. `src.Build` uses them, too, also for directories that are not in `Binaries` |
 | `Services` | `Bin`, `Unit` (without `.service`, default `<Name>-<Bin>`), `Port`, `Path` (default `/ping`). Binaries that are not a service are replaced, not restarted |
+| `Timers` | systemd timers, without `.timer`, see below |
 | `ConfigFiles`, `ConfigDirs` | what the server reads from the repository. Directories end with `/`; default `nginx/` and `systemd/`. Your own list replaces the default |
 | `Retired` | files deployed once that are in neither of these any more, and former binaries (`bin/old`): lets a deploy delete them |
 | `Keep` | reports files that belong to the server, also when another setting names them |
 | `EnvFiles` | settings that only the server has, and the keys that must have a value |
 | `NginxDir` | the nginx files; default `nginx/`. Must be in `ConfigFiles` or `ConfigDirs` |
-| `NoNginx` | true for a project without nginx |
-| `Reminders` | what to tell the person when certain files change. A deploy never reloads nginx |
+| `NginxTest` | the shell command that tests the nginx files; default `sudo -n nginx -t`. For nginx in Docker: `docker exec app_nginx nginx -t` |
+| `NginxReload` | the shell command that reloads nginx, like `sudo -n systemctl reload nginx`; default none: a `Reminder` tells a person to do it |
+| `NoNginx` | true to run no nginx command. It is only that: `nginx/` is still in the default `ConfigDirs` and gets deployed. Not together with `NginxDir`, `NginxTest` or `NginxReload` |
+| `Reminders` | what to tell the person when certain files change. With `NginxReload`, drop the one for nginx |
 | `Check` | your own check. It must only read: it runs in a dry run, too |
-| `Migration` | `Env`, `Args`, `Files`, `Script`, see below |
+| `BeforeSwap`, `AfterRestart` | your own steps around a deploy, see below |
+| `Migration` | `Env` (optional), `Args`, `Files`, `Script`, see below |
 
 **Env files**: a key counts when a line starts with `KEY=` or `export KEY=` and the value is not empty (`""` and `''` are, also with a comment after a space). The last such line counts. The text is read as it is: nothing is expanded. Error messages name keys, never values.
 
-**Migration**: `Files` returns what the script needs: files of the commit, a tool given as an argument, or a binary from `src.Build`. They are sent to a temporary directory on the server, `$dir`, which is deleted afterwards. `Script` runs in `Base`. Its output is printed, so it must not print a password. `migrate` checks the commit and takes the lock like a deploy, but does not run `Test`.
+**Your own steps** are Go functions that run on your machine, with the lock held. Through `s.Read` they can read the server. To reach another machine, do it yourself. Neither runs in a dry run, which only names them.
 
-Scripts in `Check` and `Migration` are sent as they are. Other settings are checked before anything runs.
+```go
+BeforeSwap: func(src deploy.Source, s deploy.Server) error {
+	return uploadAssets(src.SHA, src.Files) // and check that they can be fetched
+},
+AfterRestart: func(sha string, s deploy.Server) error {
+	return smoke("https://app-a.example.com", sha)
+},
+```
+
+- `BeforeSwap` runs in every deploy, again after an interruption, and nothing undoes it. It must be safe to repeat, and the version before must still work with what it left.
+- `AfterRestart` can also find an nginx that has not read the new files, when `NginxReload` is not set.
+- Return an error. `log.Fatal` or a panic is like a lost connection: nothing goes back until the next deploy.
+
+**Timers** are only checked. A deploy is refused, with all of them named, while one is not installed, not `enabled` or not active. `status` shows when each last triggered and how the last run of its service went. A failed run marks the row, but does not stop a deploy: that may be the repair. Do not put the service of a timer in `Services`: it does not keep running.
+
+- **Turn one on**: `sudo systemctl enable --now app-a-sitemap.timer`. `enable` alone starts it only at the next boot.
+- **Change its schedule**: the deploy installs the new file. Then run `sudo systemctl restart app-a-sitemap.timer` on the server and look at `systemctl list-timers`.
+
+**Migration**: `Files` returns what the script needs: files of the commit, a tool given as an argument, or a binary from `src.Build`. They are sent to a temporary directory on the server, `$dir`, which is deleted afterwards. `Script` runs in `Base`. Its output is printed, so it must not print a password. `migrate` checks the commit and takes the lock like a deploy, but does not run `Test`. The tool reads no env file for the script: `Env` only checks that the settings are there. `Script` must read the file itself, like `set -a; . ./.env; set +a`, or start a program that does. Leave `Env` out when the server has no env file.
+
+Scripts in `Check` and `Migration`, and the nginx commands, are sent as they are and run in `Base`. Other settings are checked before anything runs.
 
 ## What the server needs
 
 - Linux on amd64 with systemd, `bash`, `flock`, `curl`, GNU coreutils, `grep`, `sed`, `tar`, `find`.
 - SSH with a key that needs no prompt.
-- `sudo` without a password for `nginx -t`, `bash systemd/install.sh` and `systemctl restart`.
+- `sudo` without a password for `bash systemd/install.sh`, `systemctl restart`, and what `NginxTest` and `NginxReload` use it for.
 - The user of `SSH` can write to `Base` and run as the user of the services: reading `/proc/<pid>/exe` needs that.
 
 **`systemd/install.sh`** runs as root on every deploy, after the files are replaced. It copies units to `/etc/systemd/system` and runs `systemctl daemon-reload` if one changed. It must not start or restart a service, and should do nothing when nothing changed.
@@ -217,7 +249,7 @@ Scripts in `Check` and `Migration` are sent as they are. Other settings are chec
 
 ## First deploy
 
-1. On the server: create `Base`, owned by the user of `SSH`, and the env files in it. Copy each unit to `/etc/systemd/system`, then `sudo systemctl daemon-reload` and `sudo systemctl enable app-a-web`: without `--now`, since the binary is not there yet. The tool never enables or disables a unit, and refuses to deploy while one is not enabled.
+1. On the server: create `Base`, owned by the user of `SSH`, and the env files in it. Copy each unit to `/etc/systemd/system`, then `sudo systemctl daemon-reload` and `sudo systemctl enable app-a-web`: without `--now`, since the binary is not there yet. The tool never enables or disables a unit, and refuses to deploy while one is not enabled. Each of `Timers` needs `enable --now`: it must be active. If it triggers before the first deploy, that run fails, which is harmless.
 2. Create `bin/deployed-files`:
    - Nothing there yet: an empty file.
    - Files from another tool or a checkout: compare the config files with the repository first. When they are as they should be, write one line for each, in `Base`. Put your own `ConfigFiles` and `ConfigDirs` in place of `app.json`, `nginx` and `systemd`:
@@ -229,11 +261,19 @@ Scripts in `Check` and `Migration` are sent as they are. Other settings are chec
      ```
 
      Leave out files that are not in the repository: a listed file that the commit does not have gets deleted.
-3. Run `status`, then `--dry-run deploy`, then `deploy`.
+3. Run `status`, then `--dry-run deploy`, then `deploy`. `status` exits non-zero until the services run. When `Base` is not there, every command says so and names the path.
+
+**`Base` was a git checkout**: keep it, and make the list as above. A deploy leaves `.git`, the sources and everything else it does not manage alone. From then on nobody may run `git pull` or `git checkout` there: it changes files behind the deploy, which then stops. Once a deploy went well, move `.git` away so that this cannot happen; `git status` there means nothing any more.
+
+**Try it out before it is released** with a `go.work` that names your project and a checkout of this one (`go work init . ../deploy-tool`). Do not write a `require` for it in `go.mod`, and do not commit `go.work`. This is good for `status` only: a deploy builds an export of the commit without `go.work`, so `buildinfo` would not be found.
+
+**Several environments on one server**: one `Config` for each, with its own `Name`, `Base`, units and ports. Let your `cmd/deploy` pick one, for example by an environment variable, before it calls `deploy.Main`. The lock is for each `Base`, so they do not block each other. nginx is shared: a broken file of one stops the deploys of all.
 
 **Services that already run under something else**, like pm2, hold the ports until they are stopped. Do steps 1 to 3 up to the dry run while they run. Then stop them, make sure they do not come back at boot, and run `deploy` right away: the services are down until it is done, tests and build included. Remove the old deploy command in the same commit, or make it call this one: it does not know the lock, and two deploys at once can overwrite each other.
 
-**A new service** needs its unit installed and enabled by a person before the deploy that brings it.
+**A new service or timer** needs its unit installed and enabled by a person before the deploy that brings it.
+
+**A new name for a binary**, by `BinaryNames` or a moved directory: put the old path (`bin/old`) in `Retired`, and the new one in the `ExecStart` of the unit.
 
 **Going back to a tool that knows a list without sums**: `cut -d' ' -f1 bin/deployed-files >bin/list.tmp && mv bin/list.tmp bin/deployed-files`
 

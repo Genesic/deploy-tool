@@ -1,12 +1,12 @@
 package deploy
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -90,7 +90,7 @@ func (d *deployer) Deploy() error {
 	}
 	if err := d.nginxTest(); err != nil {
 		// A bad file from an earlier deploy stays on the server: let its repair through.
-		if !slices.ContainsFunc(s.paths(), func(p string) bool { return strings.HasPrefix(p, d.cfg.NginxDir) }) {
+		if !d.cfg.touchesNginx(s.paths()) {
 			return fmt.Errorf("換檔前 %v\n這一版沒有改 %s，修不好它。伺服器沒有任何改動", err, d.cfg.NginxDir)
 		}
 		d.logf("換檔前 %v\n這一版有改 %s，繼續部署，換檔後再檢查一次", err, d.cfg.NginxDir)
@@ -106,10 +106,29 @@ func (d *deployer) Deploy() error {
 			d.logf("[dry-run] 換成新版 %s", p)
 		}
 		d.remind(s.paths())
+		if d.cfg.BeforeSwap != nil {
+			d.logf("[dry-run] 換檔前會執行專案的 BeforeSwap")
+		}
 		d.logf("[dry-run] 裝 systemd unit，重啟 %s，然後檢查", strings.Join(names, "、"))
+		if d.cfg.NginxReload != "" {
+			d.logf("[dry-run] 上次成功的部署之後 %s 有變動，就執行 %s", d.cfg.NginxDir, d.cfg.NginxReload)
+		}
+		if d.cfg.AfterRestart != nil {
+			d.logf("[dry-run] 服務檢查通過後會執行專案的 AfterRestart")
+		}
 		return nil
 	}
 
+	if d.cfg.BeforeSwap != nil {
+		d.logf("執行專案的 BeforeSwap")
+		src, err := d.local.Source(sha)
+		if err == nil {
+			err = d.cfg.BeforeSwap(src, d.remote)
+		}
+		if err != nil {
+			return fmt.Errorf("BeforeSwap 失敗：%v\n換檔前停下，伺服器沒有任何改動", err)
+		}
+	}
 	changed := slices.DeleteFunc(slices.Clone(files), func(f File) bool { return !slices.Contains(s.Put, f.Path) })
 	if err := d.remote.Upload(changed); err != nil {
 		return fmt.Errorf("%v（還沒換檔，線上不受影響）", err)
@@ -144,7 +163,43 @@ func (d *deployer) activate(sha string) error {
 	for _, svc := range d.cfg.Services {
 		want[svc.Bin] = sha
 	}
-	return d.probe(d.cfg.Services, want)
+	if err := d.probe(d.cfg.Services, want); err != nil {
+		return err
+	}
+	if d.cfg.NginxReload != "" {
+		prev, err := d.remote.Previous()
+		if err != nil {
+			return err
+		}
+		if err := d.reloadNginx(prev); err != nil {
+			return err
+		}
+	}
+	if d.cfg.AfterRestart != nil {
+		d.logf("執行專案的 AfterRestart")
+		if err := d.cfg.AfterRestart(sha, d.remote); err != nil {
+			return fmt.Errorf("AfterRestart 失敗：%v", err)
+		}
+	}
+	return nil
+}
+
+// needsReload: an nginx file was touched since the last good version. That can
+// have been an interrupted deploy, whether it got to the reload or not.
+func (d *deployer) needsReload(prev previous) bool {
+	return d.cfg.NginxReload != "" && d.cfg.touchesNginx(slices.Concat(prev.Files, prev.Absent))
+}
+
+// reloadNginx tests again right before: a while has passed since the last time.
+func (d *deployer) reloadNginx(prev previous) error {
+	if !d.needsReload(prev) {
+		return nil
+	}
+	if err := d.remote.NginxTest(); err != nil {
+		return err
+	}
+	d.logf("nginx reload")
+	return d.remote.NginxReload()
 }
 
 // rollback puts the last good version back after cause. s is the swap that
@@ -164,11 +219,14 @@ func (d *deployer) rollback(s swap, cause error) error {
 	case len(prev.Files)+len(prev.Absent) == 0:
 		return d.failed(fmt.Errorf("%v\n這次沒有換任何檔案，沒有前一版可以換回", cause))
 	case len(services) == 0 || !had(installUnits):
+		if d.needsReload(prev) {
+			cause = fmt.Errorf("%v\nnginx 可能還沒載入 %s 的新檔案，下次部署會 reload", cause, d.cfg.NginxDir)
+		}
 		return d.failed(fmt.Errorf("%v\n伺服器上沒有完整的前一版可以換回", cause))
 	}
 
 	d.logf("❌ %v\n換回前一版。失敗時的狀態：", cause)
-	if err := d.table(); err != nil {
+	if _, err := d.table(); err != nil {
 		d.logf("有些狀態查不到：%v", err)
 	}
 	if err := d.remote.Restore(prev, s); err != nil {
@@ -180,7 +238,16 @@ func (d *deployer) rollback(s swap, cause error) error {
 	for _, svc := range services {
 		paths = append(paths, bin(svc.Bin))
 	}
-	errs := []error{d.nginxTest(), d.remote.Restart()}
+	nginxErr := d.nginxTest()
+	restartErr := d.remote.Restart()
+	if nginxErr == nil {
+		nginxErr = d.reloadNginx(prev)
+	}
+	errs := []error{nginxErr, restartErr}
+	// Without the reload that is due, prevDir stays: the next deploy makes up for it.
+	if nginxErr == nil || !d.needsReload(prev) {
+		errs = append(errs, d.remote.Accept())
+	}
 	commits, err := d.remote.Commits(paths)
 	if errs = append(errs, err); err == nil {
 		want := map[string]string{}
@@ -189,14 +256,18 @@ func (d *deployer) rollback(s swap, cause error) error {
 		}
 		errs = append(errs, d.probe(services, want))
 	}
-	tableErr := d.table()
+	_, tableErr := d.table()
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("%v\n檔案已換回前一版，但它也有問題，要由人處理：\n%v\n見 %s", cause, err, d.cfg.Doc)
 	}
 	if tableErr != nil {
 		d.logf("有些狀態查不到：%v", tableErr)
 	}
-	return fmt.Errorf("%v\n部署失敗，已換回前一版，服務正常。資料庫不會跟著還原。修好後 push 再部署，見 %s", cause, d.cfg.Doc)
+	checked := ""
+	if d.cfg.AfterRestart != nil {
+		checked = "（只做了服務檢查，沒有對它執行 AfterRestart）"
+	}
+	return fmt.Errorf("%v\n部署失敗，已換回前一版，服務正常"+checked+"。資料庫不會跟著還原。修好後 push 再部署，見 %s", cause, d.cfg.Doc)
 }
 
 // lock keeps other deploys out, then looks at the branch again: building
@@ -251,7 +322,7 @@ func (d *deployer) Migrate(args []string) error {
 		return err
 	}
 	defer release()
-	if err := d.checkEnv([]EnvFile{m.Env}); err != nil {
+	if err := d.checkEnv(m.envFiles()); err != nil {
 		return err
 	}
 	if err := d.remote.Migrate(m, files); err != nil {
@@ -265,7 +336,7 @@ func (d *deployer) Migrate(args []string) error {
 
 func (d *deployer) failed(cause error) error {
 	d.logf("部署後的狀態：")
-	if err := d.table(); err != nil {
+	if _, err := d.table(); err != nil {
 		d.logf("有些狀態查不到：%v", err)
 	}
 	return fmt.Errorf("%v\n伺服器維持現狀，沒有換回舊版。修好後 push 再部署，見 %s", cause, d.cfg.Doc)
@@ -302,7 +373,7 @@ func (d *deployer) checkExist(paths []string) error {
 }
 
 // checkEnabled refuses to deploy next to a service that systemd does not start
-// at boot: a person enables it, once.
+// at boot, or a timer that does not run: a person enables them, once.
 func (d *deployer) checkEnabled() error {
 	procs, err := d.remote.Procs()
 	if err != nil {
@@ -318,10 +389,30 @@ func (d *deployer) checkEnabled() error {
 			bad = append(bad, unit+"："+state)
 		}
 	}
+	var errs []error
 	if len(bad) > 0 {
-		return fmt.Errorf("有 systemd unit 不是 enabled，不部署：\n  %s\n部署工具不改啟用狀態，要由人在伺服器上 systemctl enable，見 %s", strings.Join(bad, "\n  "), d.cfg.Doc)
+		errs = append(errs, fmt.Errorf("有 systemd unit 不是 enabled，不部署：\n  %s\n部署工具不改啟用狀態，要由人在伺服器上 systemctl enable，見 %s", strings.Join(bad, "\n  "), d.cfg.Doc))
 	}
-	return nil
+	timers, err := d.timers()
+	errs = append(errs, err)
+	bad = nil
+	for _, t := range timers {
+		if problem := t.problem(); problem != "" {
+			bad = append(bad, t.Name+".timer："+problem)
+		}
+	}
+	if len(bad) > 0 {
+		errs = append(errs, fmt.Errorf("有 systemd timer 沒有啟用或沒在執行，不部署：\n  %s\n部署工具不改啟用狀態，要由人在伺服器上 systemctl enable --now，見 %s", strings.Join(bad, "\n  "), d.cfg.Doc))
+	}
+	return errors.Join(errs...)
+}
+
+// timers does not contact the server for a project without any.
+func (d *deployer) timers() ([]timer, error) {
+	if len(d.cfg.Timers) == 0 {
+		return nil, nil
+	}
+	return d.remote.Timers()
 }
 
 // plan compares the commit with the server and makes sure it can be deployed.
@@ -493,24 +584,61 @@ func findProc(procs []proc, name string) proc {
 	return proc{Name: name, Status: "systemctl show 沒有回這個 unit"}
 }
 
-// Status shows what runs and what is on disk; "!" marks a difference.
+// Status shows what runs and what is on disk, and the timers; "!" marks what is
+// wrong. It returns an error for that, too, after everything is printed.
 func (d *deployer) Status() error {
-	tableErr := d.table()
-	origin, err := d.origin()
-	if err != nil {
-		return errors.Join(tableErr, err)
+	marked, tableErr := d.table()
+	timersMarked, timersErr := d.timerTable()
+	errs := []error{tableErr, timersErr}
+	if marked || timersMarked {
+		errs = append(errs, errors.New("有標「!」的項目不正常"))
 	}
-	d.logf("origin/%s=%s", d.cfg.Branch, short(origin))
-	return tableErr
+	if origin, err := d.origin(); err != nil {
+		errs = append(errs, err)
+	} else {
+		d.logf("origin/%s=%s", d.cfg.Branch, short(origin))
+	}
+	return joinOnce(errs)
+}
+
+// joinOnce names a problem once when several queries met it.
+func joinOnce(errs []error) error {
+	var once []error
+	for _, err := range errs {
+		if err != nil && !slices.ContainsFunc(once, func(e error) bool { return e.Error() == err.Error() }) {
+			once = append(once, err)
+		}
+	}
+	return errors.Join(once...)
+}
+
+func (d *deployer) timerTable() (marked bool, err error) {
+	timers, err := d.timers()
+	if err != nil {
+		for _, name := range d.cfg.Timers {
+			d.logf("! %s.timer ?", name)
+		}
+		return true, err
+	}
+	for _, t := range timers {
+		state, mark := t.problem(), " "
+		result, ok := t.result()
+		if state != "" || !ok {
+			mark, marked = "!", true
+		}
+		d.logf("%s %s.timer %s 上次觸發=%s %s 上次結果=%s", mark, t.Name, cmp.Or(state, t.Enabled+" "+t.Active),
+			cmp.Or(t.Last, "還沒觸發過"), cmp.Or(t.Triggers, "-"), result)
+	}
+	return marked, nil
 }
 
 // table prints every row even when a query fails: "?" is what could not be read.
-func (d *deployer) table() error {
+func (d *deployer) table() (marked bool, err error) {
 	procs, procsErr := d.remote.Procs()
 	var names, paths []string
 	width := 12
 	for _, dir := range d.cfg.Binaries {
-		names = append(names, path.Base(dir))
+		names = append(names, d.cfg.binName(dir))
 	}
 	slices.Sort(names)
 	for _, name := range names {
@@ -542,10 +670,10 @@ func (d *deployer) table() error {
 				running = short(commit)
 			}
 		}
-		if running != disk {
-			mark = "!"
+		if running != disk || running == "?" {
+			mark, marked = "!", true
 		}
 		d.logf("%s %-*s disk=%-12s running=%-12s %s", mark, width, name, disk, running, p.Status)
 	}
-	return errors.Join(errs...)
+	return marked, joinOnce(errs)
 }

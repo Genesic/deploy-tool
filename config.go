@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -40,8 +41,14 @@ type Config struct {
 	Doc    string // the project's own deploy document, named in error messages; default docs/deploy.md
 
 	Test     []string // the command that must pass first; runs in an export of the commit; default go test ./...
-	Binaries []string // main packages, like "cmd/web"; go build names each after its directory
-	Services []Service
+	Binaries []string // main packages, like "cmd/web"; each is named after its directory
+	// BinaryNames gives binaries another name than their directory, by directory:
+	// {"auth/cmd": "auth"}. It also counts for Source.Build.
+	BinaryNames map[string]string
+	Services    []Service
+	// Timers are systemd timers, without .timer. They must be installed, enabled
+	// and active; a deploy never enables or restarts one.
+	Timers []string
 
 	ConfigFiles []string // files of the repository the server reads
 	ConfigDirs  []string // directories of such files, each with a final slash; default nginx/ and systemd/
@@ -54,12 +61,21 @@ type Config struct {
 
 	EnvFiles  []EnvFile // must exist on the server; never uploaded
 	NginxDir  string    // test nginx before and after; default nginx/
-	NoNginx   bool      // leave nginx alone
-	Reminders []Reminder
+	NginxTest string    // shell command that tests the nginx files; default sudo -n nginx -t
+	// NginxReload is the shell command that makes nginx read its files again; empty: a person does it.
+	NginxReload string
+	NoNginx     bool // leave nginx alone
+	Reminders   []Reminder
 
 	// Check is the project's own look at the server before anything changes. It
 	// must only read: it also runs in a dry run.
 	Check func(Server) error
+	// BeforeSwap runs on this machine after all checks, before anything on the
+	// server changes. An error stops the deploy. It runs again in every deploy.
+	BeforeSwap func(src Source, s Server) error
+	// AfterRestart runs on this machine when the services run commit sha and
+	// passed their checks. An error brings the previous version back.
+	AfterRestart func(sha string, s Server) error
 	// Migration is what the migrate command does; nil for none.
 	Migration *Migration
 }
@@ -84,7 +100,7 @@ type Reminder struct {
 	Text     string
 }
 
-// Server lets a project's Check read from the server.
+// Server lets a project's own steps read from the server.
 type Server interface {
 	// Read runs script in Base and returns its output. An error names only
 	// step and the exit code.
@@ -93,7 +109,7 @@ type Server interface {
 
 // Migration changes the database, apart from any deploy.
 type Migration struct {
-	Env EnvFile
+	Env EnvFile // optional
 	// Args are the names of the arguments the command takes, for the usage text.
 	Args []string
 	// Files returns what Script needs. It runs before the server is contacted.
@@ -103,7 +119,7 @@ type Migration struct {
 	Script string
 }
 
-// Source is the commit a migration comes from.
+// Source is the commit that is deployed, or that a migration comes from.
 type Source struct {
 	SHA   string
 	Files []File
@@ -125,6 +141,7 @@ var (
 	envKey    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	unitName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@-]*$`)
 	urlPath   = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
+	fileName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	appName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 	sshTarget = regexp.MustCompile(`^[^-\s]\S*$`)
 )
@@ -145,6 +162,7 @@ func (c Config) complete() (*Config, error) {
 	}
 	if !c.NoNginx {
 		c.NginxDir = cmp.Or(c.NginxDir, "nginx/")
+		c.NginxTest = cmp.Or(c.NginxTest, "sudo -n nginx -t")
 	}
 	c.Services = slices.Clone(c.Services)
 	for i := range c.Services {
@@ -165,6 +183,8 @@ func (c Config) complete() (*Config, error) {
 	check(plainPath.MatchString(c.Branch), "Branch %q", c.Branch)
 	if c.NoNginx {
 		check(c.NginxDir == "", "NoNginx 和 NginxDir %q 只能設一個", c.NginxDir)
+		check(c.NginxTest == "", "NoNginx 和 NginxTest %q 只能設一個", c.NginxTest)
+		check(c.NginxReload == "", "NoNginx 和 NginxReload %q 只能設一個", c.NginxReload)
 	} else {
 		check(strings.HasSuffix(c.NginxDir, "/"), "NginxDir %q 最後要有 /", c.NginxDir)
 		check(c.deploysUnder(c.NginxDir), "NginxDir %q 不在 ConfigFiles 或 ConfigDirs 裡（沒有用 nginx 就設 NoNginx）", c.NginxDir)
@@ -180,8 +200,13 @@ func (c Config) complete() (*Config, error) {
 
 	var names []string
 	check(len(c.Binaries) > 0, "沒有 Binaries")
+	for _, dir := range slices.Sorted(maps.Keys(c.BinaryNames)) {
+		check(fileName.MatchString(c.BinaryNames[dir]), "BinaryNames 給 %q 的名稱 %q 要是單純的檔名", dir, c.BinaryNames[dir])
+		// Only Source.Build can build something that is not in Binaries.
+		check(slices.Contains(c.Binaries, dir) || cleanPath(dir) && (c.Migration != nil || c.BeforeSwap != nil), "BinaryNames 的 %q 不在 Binaries", dir)
+	}
 	for _, dir := range c.Binaries {
-		name := path.Base(dir)
+		name := c.binName(dir)
 		check(cleanPath(dir), "Binaries %q", dir)
 		check(!slices.Contains(names, name), "Binaries 有兩個 %s", name)
 		check(c.managed(bin(name)), "執行檔 %q 不是工具可以管理的路徑", bin(name))
@@ -197,11 +222,15 @@ func (c Config) complete() (*Config, error) {
 		check(urlPath.MatchString(s.Path), "%s 的 Path %q", s.Unit, s.Path)
 		bins, units = append(bins, s.Bin), append(units, s.Unit)
 	}
+	for i, name := range c.Timers {
+		check(unitName.MatchString(name) && !strings.HasSuffix(name, ".timer"), "Timers %q（不含 .timer）", name)
+		check(!slices.Contains(c.Timers[:i], name), "Timers 有兩個 %s", name)
+	}
 
 	envFiles := c.EnvFiles
 	if m := c.Migration; m != nil {
 		check(m.Files != nil && m.Script != "", "Migration 要有 Files 和 Script")
-		envFiles = append(slices.Clone(envFiles), m.Env)
+		envFiles = slices.Concat(envFiles, m.envFiles())
 	}
 	for _, e := range envFiles {
 		check(envPath.MatchString(e.Path) && path.Clean(e.Path) == e.Path && !strings.HasPrefix(e.Path, "../"), "env 檔 %q", e.Path)
@@ -217,12 +246,24 @@ func (c Config) complete() (*Config, error) {
 	return &c, errors.Join(errs...)
 }
 
+// envFiles is Env, or nothing when it is not set. Keys without a Path are a mistake.
+func (m *Migration) envFiles() []EnvFile {
+	if m.Env.Path == "" && len(m.Env.Keys) == 0 {
+		return nil
+	}
+	return []EnvFile{m.Env}
+}
+
 func bin(name string) string { return binDir + "/" + name }
+
+func (c *Config) binName(dir string) string {
+	return cmp.Or(c.BinaryNames[dir], path.Base(dir))
+}
 
 // isBin: p is a binary of this version. One in Retired is not: it may as well
 // be a config file of an older layout.
 func (c *Config) isBin(p string) bool {
-	return slices.ContainsFunc(c.Binaries, func(dir string) bool { return bin(path.Base(dir)) == p })
+	return slices.ContainsFunc(c.Binaries, func(dir string) bool { return bin(c.binName(dir)) == p })
 }
 
 func (c *Config) originRef() string {
@@ -246,6 +287,10 @@ func (c *Config) isConfig(p string) bool {
 func (c *Config) deploysUnder(dir string) bool {
 	return hasPrefix(dir, c.ConfigDirs) ||
 		slices.ContainsFunc(slices.Concat(c.ConfigFiles, c.ConfigDirs), func(p string) bool { return strings.HasPrefix(p, dir) })
+}
+
+func (c *Config) touchesNginx(paths []string) bool {
+	return slices.ContainsFunc(paths, func(p string) bool { return strings.HasPrefix(p, c.NginxDir) })
 }
 
 func hasPrefix(p string, prefixes []string) bool {

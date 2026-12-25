@@ -240,27 +240,50 @@ func (g git) Build(sha string) ([]File, error) {
 }
 
 // compile builds main packages for the server and checks that each binary
-// carries sha. go build names a binary after its directory.
+// carries sha. go build names a binary after its directory and silently keeps
+// one of two with the same name, so those are built apart. Upper and lower case
+// count as the same: they are one file on some disks.
 func (g git) compile(src, sha string, dirs []string) ([]File, error) {
+	var names []string
+	var batches [][]string
+	for _, dir := range dirs {
+		name := g.cfg.binName(dir)
+		if slices.Contains(names, name) {
+			return nil, fmt.Errorf("有兩個執行檔叫 %s，用 BinaryNames 取不同的名稱", name)
+		}
+		names = append(names, name)
+		i := slices.IndexFunc(batches, func(batch []string) bool {
+			return !slices.ContainsFunc(batch, func(other string) bool { return strings.EqualFold(path.Base(other), path.Base(dir)) })
+		})
+		if i < 0 {
+			i, batches = len(batches), append(batches, nil)
+		}
+		batches[i] = append(batches[i], dir)
+	}
 	out, err := os.MkdirTemp("", "deploy-bin-")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = os.RemoveAll(out) }()
-	args := []string{"build", "-trimpath", "-ldflags", "-s -w -X " + stampVar + "=" + marker + sha, "-o", out + "/"}
-	for _, dir := range dirs {
-		args = append(args, "./"+dir)
-	}
-	if err := g.run(src, goEnv("GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"), "go", args...); err != nil {
-		return nil, err
-	}
-	var files []File
-	for _, dir := range dirs {
-		name := path.Base(dir)
-		b, err := os.ReadFile(filepath.Join(out, name))
-		if err != nil {
+	built := map[string][]byte{}
+	for i, batch := range batches {
+		to := filepath.Join(out, strconv.Itoa(i))
+		args := []string{"build", "-trimpath", "-ldflags", "-s -w -X " + stampVar + "=" + marker + sha, "-o", to + "/"}
+		for _, dir := range batch {
+			args = append(args, "./"+dir)
+		}
+		if err := g.run(src, goEnv("GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"), "go", args...); err != nil {
 			return nil, err
 		}
+		for _, dir := range batch {
+			if built[dir], err = os.ReadFile(filepath.Join(to, path.Base(dir))); err != nil {
+				return nil, err
+			}
+		}
+	}
+	var files []File
+	for i, dir := range dirs {
+		name, b := names[i], built[dir]
 		if got, err := commitOf(string(b)); err != nil || got != sha {
 			return nil, fmt.Errorf("%s 編出來的 commit 標記是 %q，不是 %s（main 要用到 %s 的 Commit）", name, got, short(sha), buildinfoPkg)
 		}

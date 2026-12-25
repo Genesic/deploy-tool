@@ -227,7 +227,54 @@ type fakeRemote struct {
 	commitsErr error
 	uploadErr  error
 	restartErr error
+	reloadErr  error
+	timers     []timer
+	timersErr  error
+	loaded     map[string]string // the files of nginx/ that nginx runs with
+	dieAt      int               // the call that changes or tests something, counted from 1, before which the deploy dies; 0 is never
 }
+
+type died struct{}
+
+// tick is called at the start of every step that a deploy can be cut off before.
+func (r *fakeRemote) tick() {
+	if r.dieAt--; r.dieAt == 0 {
+		panic(died{})
+	}
+}
+
+func (r *fakeRemote) nginxFiles() map[string]string {
+	files := map[string]string{}
+	err := filepath.WalkDir(filepath.Join(r.cfg.Base, "nginx"), func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		files[p] = string(b)
+		return err
+	})
+	if err != nil {
+		panic(err)
+	}
+	return files
+}
+
+func (r *fakeRemote) NginxReload() error {
+	r.tick()
+	r.steps = append(r.steps, "reload")
+	if r.reloadErr != nil {
+		return r.reloadErr
+	}
+	r.loaded = r.nginxFiles()
+	return nil
+}
+
+func (r *fakeRemote) Accept() error {
+	r.tick()
+	return r.host.Accept()
+}
+
+func (r *fakeRemote) Timers() ([]timer, error) { return r.timers, r.timersErr }
 
 func (r *fakeRemote) Lock() (func(), error) {
 	r.calls++
@@ -279,6 +326,7 @@ func (r *fakeRemote) Ping(port int, path string) (int, error) {
 }
 
 func (r *fakeRemote) NginxTest() error {
+	r.tick()
 	r.steps = append(r.steps, "nginx")
 	if len(r.nginx) == 0 {
 		if exec.Command("grep", "-rq", "broken", filepath.Join(r.cfg.Base, "nginx")).Run() == nil {
@@ -292,6 +340,7 @@ func (r *fakeRemote) NginxTest() error {
 }
 
 func (r *fakeRemote) Upload(files []File) error {
+	r.tick()
 	r.steps = append(r.steps, "upload")
 	if r.uploadErr != nil {
 		return r.uploadErr
@@ -304,22 +353,25 @@ func (r *fakeRemote) Upload(files []File) error {
 }
 
 func (r *fakeRemote) Swap(s swap) error {
+	r.tick()
 	r.steps = append(r.steps, "swap")
 	return r.host.Swap(s)
 }
 
 func (r *fakeRemote) Restore(prev previous, s swap) error {
+	r.tick()
 	r.steps = append(r.steps, "restore")
 	if r.restoring != nil {
 		r.restoring()
 	}
 	if !r.sticky {
-		r.bad, r.crash, r.stuck, r.down, r.missing, r.restartErr = "", "", "", "", "", nil
+		r.bad, r.crash, r.stuck, r.down, r.missing, r.restartErr, r.reloadErr = "", "", "", "", "", nil, nil
 	}
 	return r.host.Restore(prev, s)
 }
 
 func (r *fakeRemote) Restart() error {
+	r.tick()
 	r.steps = append(r.steps, "restart "+strings.Join(r.cfg.units(), ","))
 	if r.restartErr != nil || r.dryRun {
 		return r.restartErr
@@ -363,7 +415,7 @@ type world struct {
 func (s shape) release(sha string, config map[string]string) []File {
 	var files []File
 	for _, dir := range s.cfg.Binaries {
-		files = append(files, File{Path: bin(path.Base(dir)), Exec: true, Data: []byte("\x7fELF" + marker + sha + "\x00")})
+		files = append(files, File{Path: bin(s.cfg.binName(dir)), Exec: true, Data: []byte("\x7fELF" + marker + sha + "\x00")})
 	}
 	for p, data := range config {
 		files = append(files, File{Path: p, Exec: strings.HasSuffix(p, ".sh"), Data: []byte(data)})
@@ -460,9 +512,20 @@ func newWorld(t *testing.T, s shape) *world {
 		r.procs[svc.Unit] = &proc{Name: svc.Unit, PID: 100 + i, Status: "running", Enabled: "enabled", Restarts: 3}
 		r.running[100+i] = shaA
 	}
+	r.loaded = r.nginxFiles()
+	for _, name := range cfg.Timers {
+		r.timers = append(r.timers, goodTimer(name))
+	}
 	w := &world{&deployer{cfg: cfg, local: l, remote: r, out: out, sleep: func(time.Duration) {}}, s, cfg, l, r, out}
 	w.checkOut(shaB, s.configB)
 	return w
+}
+
+func goodTimer(name string) timer {
+	t := timer{Name: name, Load: "loaded", Enabled: "enabled", Active: "active", Last: "Fri 2026-12-25 07:00:00 UTC", Triggers: name + ".service"}
+	t.Triggered.Load, t.Triggered.Active, t.Triggered.Result, t.Triggered.Status = "loaded", "inactive", "success", "0"
+	t.Triggered.Started = t.Last
+	return t
 }
 
 // with returns config plus or minus some files; "" removes one.

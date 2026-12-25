@@ -281,6 +281,19 @@ func TestFlowRollback(t *testing.T) {
 	if _, commit, err := d.remote.Exe(100); err != nil || commit != good {
 		t.Errorf("runs %q %v, want %s", commit, err, good)
 	}
+
+	// status exits with 1 for a row with "!", with the whole table printed.
+	status := func() (int, string) {
+		var stdout, stderr bytes.Buffer
+		return run(f.cfg, []string{"status"}, &stdout, &stderr), stdout.String()
+	}
+	if code, out := status(); code != 0 {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	put(t, f.cfg.Base, "bin/auth-server", marker+shaC, 0o755)
+	if code, out := status(); code != 1 || !strings.Contains(out, "! auth-server ") || !strings.Contains(out, "  web-server ") || !strings.Contains(out, "origin/main=") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
 }
 
 // The connection that holds the lock ends right after it got the lock.

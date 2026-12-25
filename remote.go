@@ -3,6 +3,7 @@ package deploy
 import (
 	"archive/tar"
 	"bufio"
+	"cmp"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -75,6 +76,7 @@ type Remote interface {
 	Digests(paths []string) (map[string]digest, error) // leaves out missing files
 	Ping(port int, path string) (int, error)
 	NginxTest() error
+	Timers() ([]timer, error) // one for each of Config.Timers, in that order
 
 	// Lock returns errLocked while another deploy holds it. The calls below
 	// change nothing once it is lost.
@@ -82,9 +84,10 @@ type Remote interface {
 	Upload(files []File) error
 	Swap(s swap) error // errChanged when the server is no longer as in s.Live and s.Blocking, or errLockLost; then nothing changed
 	Restart() error
-	Accept() error // the new version is good: forget the previous one
+	NginxReload() error
+	Accept() error // what is in place is good, and nginx runs with it: forget the previous version
 	Previous() (previous, error)
-	Restore(prev previous, s swap) error // errors like Swap
+	Restore(prev previous, s swap) error // errors like Swap; leaves prev for Accept
 	Migrate(m *Migration, files []File) error
 }
 
@@ -145,10 +148,28 @@ func shellCommand(argv ...string) command {
 
 func (h host) cd() string { return "cd '" + strings.ReplaceAll(h.cfg.Base, "'", `'\''`) + "'" }
 
+// enter is cd for the first contact with a server: it ends with noBaseExit, and
+// noBase as the only output, when that fails.
+func (h host) enter() string {
+	return fmt.Sprintf("%s 2>/dev/null || { echo %s; exit %d; }\n", h.cd(), noBase, noBaseExit)
+}
+
+const (
+	noBase     = "deploy-no-base"
+	noBaseExit = 78
+)
+
+func (h host) errNoBase() error {
+	return fmt.Errorf("伺服器上沒有 Base %s（或不是目錄、沒有權限進去）：第一次部署的準備見 %s", h.cfg.Base, h.cfg.Doc)
+}
+
 // Read never prints remote output, so a failing command cannot leak what it read.
 func (h host) Read(step, script string) (string, error) {
-	out, err := h.command(h.cd()+" && {\n"+script+"\n}", nil).Output()
+	out, err := h.command(h.enter()+script, nil).Output()
 	if err != nil {
+		if exitCode(err) == noBaseExit && string(out) == noBase+"\n" {
+			return "", h.errNoBase()
+		}
 		return "", stepError{step, exitCode(err)}
 	}
 	return string(out), nil
@@ -190,16 +211,24 @@ func (h host) Procs() ([]proc, error) {
 	return parseProcs(out)
 }
 
-// parseProcs reads systemctl show: one block of key=value lines per unit,
-// blocks apart by an empty line. systemd picks the order of the keys.
+// showBlocks reads systemctl show: one block of key=value lines per unit,
+// blocks apart by empty lines. systemd picks the order of the keys.
+func showBlocks(out string) []map[string]string {
+	blocks := []map[string]string{{}}
+	for line := range strings.Lines(strings.TrimSpace(out)) {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+		if last := blocks[len(blocks)-1]; k != "" {
+			last[k] = v
+		} else if len(last) > 0 {
+			blocks = append(blocks, map[string]string{})
+		}
+	}
+	return blocks
+}
+
 func parseProcs(out string) ([]proc, error) {
 	var procs []proc
-	for block := range strings.SplitSeq(strings.TrimSpace(out), "\n\n") {
-		kv := map[string]string{}
-		for line := range strings.Lines(block) {
-			k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
-			kv[k] = v
-		}
+	for _, kv := range showBlocks(out) {
 		pid, err1 := strconv.Atoi(kv["MainPID"])
 		restarts, err2 := strconv.Atoi(kv["NRestarts"])
 		name, ok := strings.CutSuffix(kv["Id"], ".service")
@@ -213,6 +242,102 @@ func parseProcs(out string) ([]proc, error) {
 		procs = append(procs, p)
 	}
 	return procs, nil
+}
+
+// timer is a systemd timer and the unit it triggers. What systemd does not say is "".
+type timer struct {
+	Name      string // without .timer
+	Load      string // LoadState: "loaded", "not-found", ...
+	Enabled   string // like proc.Enabled
+	Active    string // ActiveState: "active" while it waits for its next time
+	Last      string // when it last triggered, in the server's words
+	Triggers  string // the unit it starts, with .service
+	Triggered struct {
+		Load, Active, Result, Status string
+		Started                      string // since the server was started
+	}
+}
+
+// Timers prints one block for each timer. The keys of the unit it triggers get
+// a prefix.
+func (h host) Timers() ([]timer, error) {
+	out, err := h.Read("systemctl show timers", fmt.Sprintf(`for t in %s; do
+echo "Timer=$t"
+show=$(systemctl show -p LoadState,UnitFileState,ActiveState,LastTriggerUSec,Unit "$t.timer") || exit 1
+echo "$show"
+unit=$(echo "$show" | sed -n 's/^Unit=//p')
+if [ -n "$unit" ]; then
+	show=$(systemctl show -p LoadState,ActiveState,Result,ExecMainStatus,ExecMainStartTimestamp -- "$unit") || exit 1
+	echo "$show" | sed 's/^/Triggered/'
+fi
+echo
+done`, strings.Join(h.cfg.Timers, " ")))
+	if err != nil {
+		return nil, err
+	}
+	return parseTimers(out, h.cfg.Timers)
+}
+
+func parseTimers(out string, names []string) ([]timer, error) {
+	when := func(s string) string { // older versions of systemd say n/a
+		if s == "n/a" {
+			return ""
+		}
+		return s
+	}
+	blocks := showBlocks(out)
+	if len(blocks) != len(names) {
+		return nil, errors.New("systemctl show timers: cannot parse output")
+	}
+	var timers []timer
+	for i, kv := range blocks {
+		t := timer{Name: kv["Timer"], Load: kv["LoadState"], Enabled: kv["UnitFileState"], Active: kv["ActiveState"],
+			Last: when(kv["LastTriggerUSec"]), Triggers: kv["Unit"]}
+		u := &t.Triggered
+		u.Load, u.Active, u.Result = kv["TriggeredLoadState"], kv["TriggeredActiveState"], kv["TriggeredResult"]
+		u.Status, u.Started = kv["TriggeredExecMainStatus"], when(kv["TriggeredExecMainStartTimestamp"])
+		if t.Name != names[i] || t.Load == "" || t.Active == "" || t.Triggers != "" && (u.Load == "" || u.Active == "") {
+			return nil, errors.New("systemctl show timers: cannot parse output")
+		}
+		timers = append(timers, t)
+	}
+	return timers, nil
+}
+
+// problem is why no deploy may go on next to t; "" when it runs as it should.
+func (t timer) problem() string {
+	if t.Load == "not-found" {
+		return "沒有安裝（not-found）"
+	}
+	var problems []string
+	if t.Enabled != "enabled" {
+		problems = append(problems, cmp.Or(t.Enabled, "不是 enabled（"+t.Load+"）"))
+	}
+	if t.Active != "active" {
+		problems = append(problems, "沒在執行（"+t.Active+"）")
+	}
+	return strings.Join(problems, "、")
+}
+
+// result is how the last run of what t triggers went, and whether that is fine.
+func (t timer) result() (string, bool) {
+	switch u := t.Triggered; {
+	case t.Triggers == "":
+		return "-", true // problem says why
+	case u.Load != "loaded":
+		return u.Load, false
+	case u.Result != "" && u.Result != "success":
+		if u.Status != "" && u.Status != "0" {
+			return u.Result + "（status " + u.Status + "）", false
+		}
+		return u.Result, false
+	case u.Active != "inactive":
+		return u.Active, true
+	case u.Started == "": // then success is only the default
+		return "開機後還沒跑過", true
+	default:
+		return u.Result, true
+	}
 }
 
 func (h host) Exe(pid int) (string, string, error) {
@@ -364,10 +489,14 @@ func (h host) Ping(port int, path string) (int, error) {
 
 // NginxTest reports what nginx says: its messages name files and lines, not secrets.
 func (h host) NginxTest() error {
-	if out, err := h.command("sudo -n nginx -t 2>&1", nil).Output(); err != nil {
-		return fmt.Errorf("nginx -t 沒過（exit %d）：\n%s", exitCode(err), strings.TrimSpace(string(out)))
+	if out, err := h.command(h.cd()+" && {\n"+h.cfg.NginxTest+"\n} 2>&1", nil).Output(); err != nil {
+		return fmt.Errorf("nginx 測試沒過（%s：exit %d）：\n%s", h.cfg.NginxTest, exitCode(err), strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func (h host) NginxReload() error {
+	return h.change("nginx reload："+h.cfg.NginxReload, h.cfg.NginxReload, nil)
 }
 
 var (
@@ -389,7 +518,7 @@ func (h *host) Lock() (func(), error) {
 	}
 	r, stdin := io.Pipe()
 	// The parent of sh is flock itself.
-	cmd := h.command(fmt.Sprintf(`%s && exec flock -n -o -E %d . sh -c 'echo $PPID && exec cat >/dev/null'`, h.cd(), lockedExit), r)
+	cmd := h.command(fmt.Sprintf(`%sexec flock -n -o -E %d . sh -c 'echo $PPID && exec cat >/dev/null'`, h.enter(), lockedExit), r)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -407,10 +536,14 @@ func (h *host) Lock() (func(), error) {
 		}, nil
 	}
 	_ = stdin.Close()
-	if code := exitCode(cmd.Wait()); code != lockedExit {
+	switch code := exitCode(cmd.Wait()); {
+	case code == lockedExit:
+		return nil, errLocked
+	case code == noBaseExit && line == noBase+"\n":
+		return nil, h.errNoBase()
+	default:
 		return nil, fmt.Errorf("lock the server: exit %d", code)
 	}
-	return nil, errLocked
 }
 
 // Upload puts files in the stage directory. Nothing in use changes.
@@ -538,7 +671,9 @@ func stopScript(cleanUp string) string {
 // previous is what prevDir holds: how the files that deploys replaced since the
 // last good version were in it. Swap adds a path only the first time, so after
 // interrupted deploys it is still the version that passed the checks, never a
-// mix. It is gone once a deploy passes them or the files are back.
+// mix. It also tells whether nginx may run with other files than those in place.
+// Only Accept takes it away: once a deploy passes the checks, or once the files
+// are back and nginx has read them.
 type previous struct {
 	Files  []string // kept in prevDir/files
 	Absent []string // not there in that version
@@ -582,7 +717,8 @@ func (h host) Previous() (previous, error) {
 
 // Restore puts prev back in place of what s brought. Like Swap, it changes
 // nothing when somebody edited one of the files meanwhile, replaces each file
-// with one rename, and keeps both versions in the list until it is done.
+// with one rename, and keeps both versions in the list until it is done. prevDir
+// stays, now equal to what is in place.
 func (h host) Restore(prev previous, s swap) error {
 	paths := slices.Concat(prev.Files, prev.Absent)
 	for _, p := range paths {
@@ -607,7 +743,6 @@ func (h host) Restore(prev previous, s swap) error {
 		b.WriteString(moveScript(prevDir+"/.tmp", p))
 	}
 	fmt.Fprintf(&b, "cp -p %[2]s/list %[2]s/.tmp; mv -f %[2]s/.tmp %[1]s\n", deployedList, prevDir)
-	b.WriteString(dropPrevious)
 	return swapError(h.change("換回前一版", b.String(), nil))
 }
 

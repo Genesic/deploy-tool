@@ -1038,9 +1038,7 @@ func TestStatus(t *testing.T) {
 	w.put(t, "bin/web", marker+shaB)
 	w.put(t, "bin/report", "no marker")
 	w.remove(t, "bin/lists")
-	if err := w.Status(); err != nil {
-		t.Fatal(err)
-	}
+	wantErr(t, w.Status(), "有標「!」的項目")
 	for _, want := range []string{
 		"  api          disk=aaaaaaaaaaaa running=aaaaaaaaaaaa running",
 		"! web          disk=bbbbbbbbbbbb running=aaaaaaaaaaaa running",
@@ -1238,11 +1236,11 @@ func TestConfigChecks(t *testing.T) {
 		"Binaries 有兩個":              func(c *Config) { c.Binaries = append(c.Binaries, "tools/web-server") },
 		`"bin/logs" 不是工具`:           func(c *Config) { c.Binaries = append(c.Binaries, "cmd/logs") },
 		`"bin/deploy-new" 不是工具`:     func(c *Config) { c.Binaries = append(c.Binaries, "cmd/deploy-new") },
-		"不在 Binaries":               func(c *Config) { c.Services = append(c.Services, Service{Bin: "x", Unit: "x", Port: 1}) },
 		"Unit":                      func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a;b", Port: 1}} },
 		"重複":                        func(c *Config) { c.Services = append(c.Services, c.Services[0]) },
 		"Port":                      func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a"}} },
 		"的 Path":                    func(c *Config) { c.Services = []Service{{Bin: "web-server", Unit: "a", Port: 1, Path: "/$(x)"}} },
+		"不在 Binaries":               func(c *Config) { c.Services = append(c.Services, Service{Bin: "x", Unit: "x", Port: 1}) },
 		"env 檔":                     func(c *Config) { c.EnvFiles = []EnvFile{{Path: "../x"}} },
 		"會被部署蓋掉":                    func(c *Config) { c.EnvFiles = []EnvFile{{Path: "app.json"}} },
 		"key":                       func(c *Config) { c.EnvFiles = []EnvFile{{Path: ".env", Keys: []string{"a b"}}} },
@@ -1250,9 +1248,25 @@ func TestConfigChecks(t *testing.T) {
 		"工具要寫 bin/migrate-tmp":      func(c *Config) { c.Keep = func(p string) bool { return p == "bin/migrate-tmp" } },
 		`"bin/deployed-files" 不是工具`: func(c *Config) { c.Retired = []string{"bin/deployed-files"} },
 		"systemd/install.sh 要在":     func(c *Config) { c.ConfigDirs = []string{"nginx/"} },
-		"沒有 Services":               func(c *Config) { c.Services = nil },
-		"沒有 Binaries":               func(c *Config) { c.Binaries = nil },
-		`"/tmp" 不是工具可以`:             func(c *Config) { c.Retired = []string{"/tmp"} },
+		"NginxTest \"true\"":        func(c *Config) { c.NoNginx, c.NginxTest = true, "true" },
+		"NginxReload \"true\"":      func(c *Config) { c.NoNginx, c.NginxReload = true, "true" },
+		"Timers \"a.timer\"":        func(c *Config) { c.Timers = []string{"a.timer"} },
+		"Timers \"a;b\"":            func(c *Config) { c.Timers = []string{"a;b"} },
+		"Timers 有兩個 a":              func(c *Config) { c.Timers = []string{"a", "b", "a"} },
+		`env 檔 ""`: func(c *Config) {
+			c.Migration = &Migration{Env: EnvFile{Keys: []string{"db_dsn"}}, Files: c.Migration.Files, Script: "true"}
+		},
+		"Binaries 有兩個 web-server": func(c *Config) { c.BinaryNames = map[string]string{"cmd/auth-server": "web-server"} },
+		`名稱 "a/b"`:                func(c *Config) { c.BinaryNames = map[string]string{"cmd/web-server": "a/b"} },
+		`名稱 ""`:                   func(c *Config) { c.BinaryNames = map[string]string{"cmd/web-server": ""} },
+		`名稱 "$(x)"`:               func(c *Config) { c.BinaryNames = map[string]string{"cmd/web-server": "$(x)"} },
+		`名稱 "../x"`:               func(c *Config) { c.BinaryNames = map[string]string{"cmd/web-server": "../x"} },
+		`名稱 ".env"`:               func(c *Config) { c.BinaryNames = map[string]string{"cmd/web-server": ".env"} },
+		`"bin/deploy-prev" 不是工具`:  func(c *Config) { c.BinaryNames = map[string]string{"cmd/web-server": "deploy-prev"} },
+		`"cmd/typo" 不在 Binaries`:  func(c *Config) { c.Migration, c.BinaryNames = nil, map[string]string{"cmd/typo": "x"} },
+		"沒有 Services":             func(c *Config) { c.Services = nil },
+		"沒有 Binaries":             func(c *Config) { c.Binaries = nil },
+		`"/tmp" 不是工具可以`:           func(c *Config) { c.Retired = []string{"/tmp"} },
 	} {
 		c := sharedEnv().cfg
 		set(&c)
