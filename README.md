@@ -261,6 +261,7 @@ Scripts in `Check` and `Migration`, and the nginx commands, are sent as they are
      ```
 
      Leave out files that are not in the repository: a listed file that the commit does not have gets deleted.
+   - Services run there already: have the way back ready for the first deploy, too. It needs the old binary of a service in `bin/`, under its new name, and `systemd/install.sh`. If `systemd/` is new, copy it from the repository to `Base` first and list its files like the others. Without both, a first deploy that fails leaves the new version in place.
 3. Run `status`, then `--dry-run deploy`, then `deploy`. `status` exits non-zero until the services run. When `Base` is not there, every command says so and names the path.
 
 **`Base` was a git checkout**: keep it, and make the list as above. A deploy leaves `.git`, the sources and everything else it does not manage alone. From then on nobody may run `git pull` or `git checkout` there: it changes files behind the deploy, which then stops. Once a deploy went well, move `.git` away so that this cannot happen; `git status` there means nothing any more.
@@ -269,7 +270,16 @@ Scripts in `Check` and `Migration`, and the nginx commands, are sent as they are
 
 **Several environments on one server**: one `Config` for each, with its own `Name`, `Base`, units and ports. Let your `cmd/deploy` pick one, for example by an environment variable, before it calls `deploy.Main`. The lock is for each `Base`, so they do not block each other. nginx is shared: a broken file of one stops the deploys of all.
 
-**Services that already run under something else**, like pm2, hold the ports until they are stopped. Do steps 1 to 3 up to the dry run while they run. Then stop them, make sure they do not come back at boot, and run `deploy` right away: the services are down until it is done, tests and build included. Remove the old deploy command in the same commit, or make it call this one: it does not know the lock, and two deploys at once can overwrite each other.
+**Services that already run under something else**, like pm2, hold the ports until they are stopped. Move them to systemd with the binaries they have, before the first deploy. Then each is down only for its own restart, not for the tests and the build:
+
+1. Do steps 1 and 2 while they run. Put the old binaries in `bin/`, under the names that the units start.
+2. One service at a time: stop it in pm2, `sudo systemctl start` its unit, and check that it works.
+3. Make sure that pm2 does not bring them back at boot.
+4. Run `status`, `--dry-run deploy` and `deploy`.
+
+If that first deploy fails, the old binaries come back. When they do not answer the health path yet, like `/ping`, the command says that the old version has a problem, too, although it may run well: look at the service itself.
+
+Remove the old deploy command in the same commit, or make it call this one: it does not know the lock, and two deploys at once can overwrite each other. From that commit on, the branch can only be deployed with this tool, so prepare the server soon.
 
 **A new service or timer** needs its unit installed and enabled by a person before the deploy that brings it.
 
@@ -284,7 +294,7 @@ Scripts in `Check` and `Migration`, and the nginx commands, are sent as they are
 - Use this module's `buildinfo` package in every binary, `Migration` tools too, and remove your own. Until the next deploy, `status` shows `unknown` for the running version.
 - If the install script was elsewhere, move it to `systemd/install.sh`.
 - If the list was elsewhere, copy it to `bin/deployed-files` on the server before the deploy.
-- If the binaries were elsewhere, put the old paths in `Retired`, and `bin/` in the `ExecStart` of the units. The old files are deleted by the deploy.
+- If the binaries were elsewhere, put `bin/` in the `ExecStart` of the units. Do not put the old paths in `Retired`, and leave them out of `bin/deployed-files`: the first deploy would delete them, and it cannot go back by itself when no service had its binary in `bin/`. If it fails, a person puts the old `ExecStart` back and restarts. Once a deploy went well, delete the old files by hand.
 - If you set no `ConfigDirs`, everything under `nginx/` and `systemd/` is deployed now, not only your `ConfigFiles`. To keep the old behavior, set `ConfigDirs: []string{}`.
 - Without nginx, set `NoNginx`: an empty `NginxDir` now means `nginx/`.
 
